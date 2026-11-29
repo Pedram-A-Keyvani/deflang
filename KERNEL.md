@@ -1,68 +1,105 @@
-# The kernel: a design
+# The kernel
 
-The design, reviewed and built (section 6, steps 1 to 4).
+**Status:** reviewed and implemented through the rollout in section 8.
 
-**The goal.** The interpreter keeps one tree, the **kernel**, with an entry for every
-language, flag, modifier and statement. Libraries add entries, so the interpreter's own
-words shrink to a small, fixed part. It replaces fixed methods like `self.share`.
+**Goal.** The interpreter keeps one tree, the **kernel**. Libraries add words to it as
+**entries**, so the interpreter's own vocabulary stays fixed and small: only `python`
+and `use`. This replaces fixed methods such as `self.share` with tree data and hooks.
 
-## 1. The lines
+Read the design in three parts:
+
+1. **Words** are declared as entries in library files (sections 2 and 4).
+2. **State** lives in `self[...]`; actions are methods (section 3).
+3. **Behavior** is attached to lines and definitions as cycle hooks (section 5).
+
+## 1. Principles
+
+- The kinds are fixed: `language`, `flag`, `modifier`, `statement`. Names are strings,
+  so libraries can add entries without changing the kernel.
+- Any file may add an entry. Replacing one from another file needs an explicit
+  `replaces FILE`; built-in entries cannot be replaced.
+- Flags apply to every language; modifiers stack in any order, each applied in turn.
+- The word for a value slot is **variable**, not "state".
+- Each library has one job and uses what it needs, so it works and checks on its own.
+  `core` bundles the everyday libraries in reading order. A library does not decide
+  where its inputs come from: the program does (for example, `server on port`).
+
+## 2. Lines
+
+### 2.1 Kinds
 
 | Line | Shape | Example |
 |---|---|---|
-| definition | `[modifiers] language[flags] pattern`, then its indented body | `internal def[written] repeat A0 times : A1` |
-| entry | `KIND NAME`, then its indented fields (section 2) | `language html`, `modifier internal` |
-| modifier on a line | `modifier rest` | `shared visits is 0` |
+| definition | `[modifiers] language[flags] pattern`, then an **indented body** | `internal def[written] repeat A0 times : A1`, with its body one level in |
+| entry | `KIND NAME`, then **indented fields** | `language html`, with `editor html` one level in |
+| modifier on a line | one or more modifiers, then the rest of the line | `shared visits is 0` |
 | statement | a whole line the reader knows | `use core`, `comment is #`, `indent 2` |
 | expression | anything else | `say 2 + 3` |
 
-A line's kind is decided from its start, in this order:
+An indented body or field block starts one level in and ends at the next line of
+level 0. Elsewhere an indented line belongs to the line one level above, and runs only
+if that line ran and left `self["answer"]` `True`.
 
-1. empty, or starting with the comment marker: nothing;
-2. indented: a body, or a line belonging to the one above (unchanged);
-3. a statement (`use`, `comment is`, `argument is`, `indent`, `error`, `` `…` ``);
-4. an entry: `language`, `flag`, `modifier` or `statement`, then a name;
-5. a modifier: it is taken off, applied, and the rest of the line is read by these rules;
-6. a language word, directly followed by a space or `[`: a definition;
-7. anything else: an expression.
+The reader classifies a line from its start, in this order:
 
-**A language word starts a definition.** At the start of a line, `def`, `python`,
-`html`, … always begin one. An expression can still use these words anywhere else. So
-do the four kind words: at the start of a line, `language`, `flag`, `modifier` and
-`statement` always declare an entry.
+1. Empty, or starting with the comment marker: nothing.
+2. Indented: a body, a field, or a line belonging to the one above; it is not
+   classified further.
+3. A statement: `use`, `comment is`, `argument is`, `indent`, `error`, `` `…` ``.
+4. An entry: `language`, `flag`, `modifier` or `statement`, then a name.
+5. A modifier: take off the first one, apply it, and classify the rest again. (This is
+   how modifiers stack.)
+6. A language word directly followed by a space or `[`: a definition.
+7. Anything else: an expression.
 
-### A definition line
+At the start of a line, a language word always begins a definition, and the four kind
+words always declare an entry. Elsewhere those words can be used normally.
+
+### 2.2 Definition lines
 
 ```
-[modifiers]  language[flags]  pattern
-internal     def[written]  repeat A0 times : A1
-             python           say A0
-             html             card A0
-             def[regex]       (A0: \d+)% or (A0: \d+) percent
+[modifiers] language[flags] pattern
+    BODY
 ```
 
-- **In front:** where it is visible (modifiers). **Right after the language:** how it
-  works (flags). **Then, after at least one space:** the pattern, with no exceptions. A
-  pattern can start with any word, or with `[`: `def python temperature A0` is a
-  def-lang def whose pattern is `python temperature A0`, and `def [ A0 ] first` one
-  whose pattern is `[ A0 ] first` (`[A0]` without spaces would be one fixed word).
+```
+internal def[written] repeat A0 times : A1
+    ...
+python say A0
+    self.say(A0)
+html card A0
+    <p>A0</p>
+def[regex] (A0: \d+)% or (A0: \d+) percent
+    return number(A0) / 100
+```
 
-### Flags
+- **In front:** modifiers, which say where the definition is visible.
+- **Right after the language, with no space:** flags, which say how it works.
+- **After at least one space:** the pattern, with no exceptions. It may start with any
+  word or with `[`: `def python temperature A0` has the pattern
+  `python temperature A0`; `def [ A0 ] first` has the pattern `[ A0 ] first`
+  (`[A0]` without spaces is one fixed word).
+- **After the pattern, one level in:** the body. It ends at the next line of level 0.
+- An argument followed immediately by a symbol (`A0 and A1, as A2`) is the argument,
+  then the symbol.
 
-1. Flags are a `[` right after the language word, with no space: `def[…]`.
-2. The pattern is separated from what is before it by at least one space; so a `[`
-   after a space is the pattern's: `def [1, 2] doubled`.
-3. Several flags: separated by commas, in any order: `def[written, regex]`.
-4. A flag may have words of its own, written out: `def[cache 60 seconds]`, as the flag's
-   `words` say. Never a variable: a flag must be known without running the program (the
-   editor, `check`, reloading).
-5. No flags: no brackets. `def[]` is an error.
-6. An unknown flag is an error that names the flags there are. Every language takes every
-   flag.
+### 2.3 Flags
 
-## 2. The tree
+1. A `[` directly after the language opens flags: `def[…]`. After a space, `[` belongs
+   to the pattern: `def [1, 2] doubled`.
+2. Several flags are comma-separated, in any order: `def[written, regex]`.
+3. A flag with `words` writes them out: `def[cache 60 seconds]`. Flags are always
+   written out, never as variables: the editor, `check` and reloading must know them
+   without running the program.
+4. No flags means no brackets; `def[]` is an error.
+5. An unknown flag is an error naming the available flags. Every language takes every
+   flag. The flag formerly written `as written` is named `written`, like every entry's
+   name.
 
-A Python body gets the kernel as `self`, and reads and changes the tree as `self[...]`:
+## 3. The tree
+
+A Python body gets the kernel as `self` and reads or changes the tree as `self[...]`.
+The following is a schematic (some values are views or live data, not literals):
 
 ```
 kernel = {
@@ -70,33 +107,38 @@ kernel = {
   "flag":        { NAME: entry },    # how one definition works
   "modifier":    { NAME: entry },    # where something is visible
   "statement":   { NAME: entry },    # whole lines the reader knows
-  "definitions": [definition, ...],  # in the order they were made: it decides reading
+  "definitions": [definition, ...],  # in creation order: it decides reading
   "aliases":     { phrase: words },  # X means Y
   "files":       { PATH: {"comment": "//", "argument": "A", "indent": 4,
                           "variables": {name: value},
-                          "names": {NAME: (FILE, NAME)}} },  # the shared ones it uses
+                          "names": {NAME: (FILE, NAME)}} },  # shared per-file settings
   "shared":      { (FILE, NAME): value },
   "variables":   the running code's: its def call's own, its file's, its shared names
   "file":        the file running now
   "program":     the program's folder
   "answer":      the last question's answer
   "store":       { LIBRARY: {...} },  # a library's own state, made on first use
-  "cycle":       the cycle running now, or None: its "name", "phase", "text",
-                 "definition", "file", "owner", "state", "error" and "depth".
-                 "state" is a dict of dicts, one for each hook owner.
+  "cycle":       the cycle running now, or None (see section 5)
 }
 ```
 
-What the interpreter does stays a method: `self.run(text)`, `self.say(value)`,
-`self.cycle(name)` (the hook points), and for a web server `self.own_variables(file)`,
-`self.changed_files()`, `self.reload(path)`. Only `self["answer"]` is set; every other
-part is changed in place. A hook reads its owner from `self["cycle"]["owner"]` and keeps
-whatever it needs for later phases under `self["cycle"]["state"][owner]`.
+**Data versus actions.** A body does not replace the tree or its top-level keys:
+`self["answer"]` is set directly, and other data is changed in place inside its keys.
+What the interpreter *does* stays a method: `self.run(text)`,
+`self.say(value)`, `self.cycle(name)` (the hook points), and, for a web server,
+`self.own_variables(file)`, `self.changed_files()` and `self.reload(path)`.
+`self.share`, `self.alias`, `self.lookup`, `self.file_path` and `self.store(name)` are
+gone: those are tree keys or library words now. Python stays in the kernel and in
+core's words.
 
-**An entry** is declared in a `.def` file, the same way in every kind: the kind and a
-one-word name, then its fields one level in. Its help is the comment lines right above
-it, like a def's description. A statement's words are a field (`words`), so its first
-line can't be read as a sentence:
+## 4. Entries
+
+### 4.1 Declaring one
+
+An entry is declared in a `.def` file with the same shape for every kind: the kind, a
+one-word name, and its fields indented one level in. The comment lines above it are
+its hover help. The name is its tree key, for example
+`kernel["statement"]["comment"]`.
 
 ```
 // Valid only in its own file.
@@ -107,8 +149,6 @@ modifier internal
         DEFINITION.seen_by = lambda file: file == DEFINITION.file
 
 // HTML: the body is the def's value, with A0, A1, ... filled in as escaped text.
-// Example: greeting "<b>Sam</b>", with html greeting A0 whose body is <p>Hello A0</p>
-//          → "<p>Hello &lt;b&gt;Sam&lt;/b&gt;</p>"
 language html
     editor html
     does in python
@@ -121,61 +161,118 @@ statement comment
         set comment marker to A0
 ```
 
-- **The first line** is the kind and a one-word name: `language html`, `modifier
-  internal`, `statement comment`. The name is the entry's key in the tree
-  (`kernel["statement"]["comment"]`) and the title of its hover.
+A statement's words are a field, so its first line is never read as a sentence.
+Brackets after a language name mean flags only.
 
-- **The fields:**
+### 4.2 Fields
 
-  | Field | Of | Is |
-  |---|---|---|
-  | `does in LANGUAGE[FLAGS]` | every kind | what the entry does, in that language (`def`, `python`, …), one level in; flags as on a definition line (`does in def[written]`) |
-  | `hook CYCLE PHASE in LANGUAGE` | every kind | behavior added to a cycle: `file`, `line`, `define`, `call`, `body`, `scope`, with `start`, `end` or `error`; its body one level in. Declaring it does nothing by itself: put the entry in front of the line it acts on (`watched use part`, `watched say 1`, `watched def double A0`). |
-  | `words` | a statement | the words it matches, written like a pattern: `comment is A0` |
-  | `reading` | a statement | `yes` if its `does` runs while lines are read (as in `check` and `compile`), not when the program runs: `comment is`, `argument is`, `indent`, `in the scope of` |
-  | `editor` | a language | VS Code's language id, for coloring and formatting its bodies |
-  | `words` | a flag | how it is written in the brackets, like a pattern: `cache A0 seconds`; without it, its name |
-  | `replaces` | every kind | the file that declared the entry it replaces, as `use` names it: `replaces language/css` |
+| Field | Of | Is |
+|---|---|---|
+| `does in LANGUAGE[FLAGS]` | every kind | what it does, in that language (`def`, `python`, …), one level in; flags as on a definition line |
+| `hook CYCLE PHASE in LANGUAGE` | every kind | behavior added to a cycle (section 5); body one level in |
+| `words` | a statement | the words it matches, written like a pattern: `comment is A0` |
+| `words` | a flag | how it is written in brackets: `cache A0 seconds`; without it, its name |
+| `reading` | a statement | `yes` if its `does` runs while lines are read (`check`, `compile`), not at run time |
+| `editor` | a language | VS Code's language id, for coloring and formatting its bodies |
+| `replaces` | every kind | the file that declared the entry it replaces, named as `use` names it |
 
-- **Cycles:** `file` wraps reading a used file; `define` wraps making a definition;
-  `call` wraps a definition call; `body` wraps running its body; `scope` wraps a
-  variable scope (a statement's, or `own_variables`); `line` wraps a statement or an
-  expression as it runs. Each has `start`, `end` and `error` phases, in that order;
-  `end` and `error` unwind in reverse hook order. `self["cycle"]["state"][owner]` is
-  scratch space for one hook to pass values to its later phases. Hooks are never
-  installed by declaring an entry: a modifier prefix turns them on for that one line,
-  and hooks on a definition (`call`, `body`, `line`, `scope`) come from the flags,
-  language or modifiers written on its definition line. A `define` hook sees the new
-  definition in `self["cycle"]["definition"]`; on a modifier-prefixed name line it
-  sees the name in `self["entry"]["name"]` (and in `self["cycle"]["variable"]`, which
-  tells a name line from a definition line). A line hook runs on the lines a build
-  replays too; alias lines a library ran while the build was made are not replayed as
-  runtime lines.
+`does` is always written `does in LANGUAGE[FLAGS]`; the language is open. What an
+entry acts on is in `self["entry"]`, decided by where its kind stands and when it acts;
+there is no `applies to`:
 
-- **`does in LANGUAGE`** is what the entry does, in any language: `does in def`,
-  `does in python`. The interpreter knows what an entry is from where it stands, and
-  when it acts: a language when its definition runs, a flag when its definition is
-  made (before its pattern is read), a modifier right after its definition is made or
-  before the rest of its name's line runs, a statement when its line is read. Its
-  `does` runs then, where it acts, and finds what it acts on in `self["entry"]`: the
-  definition, the name, the value, the body, … (the guide's 5.1).
-- **No flag or modifier is known to the kernel by name.** A definition has three
-  reading fields, with the kernel's defaults: `read_pattern` (readable patterns),
-  `read_argument` (read as an expression, for its value) and `seen_by` (every file).
-  The `entry` library gives `set A0 to A1` for making entries in def: `set arguments to
-  as written`, `set pattern to regex`, `set comment marker to A0`, `set body to
-  upper-case`, …. There is no reserved `set` word for visibility or shared names:
-  `internal` and `shared` declare `define` hooks instead. Python stays in the kernel
-  and in core's words.
-- **The help** (the comment lines above) is what the editor shows on hover.
-- **Coloring:** the editor colors an entry's parts so they read apart: the kind word
-  (`language`, `flag`, `modifier`, `statement`) like `def`; the name as a declared
-  name; the field names (`words`, `does in`, …) as keywords; a statement's
-  `words` as a pattern (fixed words and `A0`, `A1`, …); and `does`'s body in its language. It also
-  takes its keyword colors from the entries, so a library's new modifier or statement is
-  colored like `shared` or `use` wherever it is used.
+| Kind | Stands | Acts | On |
+|---|---|---|---|
+| language | at the start of a definition | when the definition runs | `definition`, `template`, `values`, `fill`, `body` |
+| flag | in brackets after the language | when the definition is made, before its pattern is read | `definition`, and the flag's words |
+| modifier | in front of a line | after a definition is made, or before the rest of a name line runs | `definition`, or `name` |
+| statement | a whole line, by its `words` | when the line is read | its words: `A0`, `A1`, … |
 
-## 3. Where every item goes
+An entry's `does` in `def` is a list of commands with no subject (`allow only in the
+file`), acting on that same `self["entry"]`. The `entry` library holds its Python:
+`set arguments to as written`, `set pattern to regex`, `set comment marker to A0`,
+`set body to upper-case`, and so on.
+
+No flag or modifier is known to the kernel by name. A definition has three reading
+fields, with the kernel's defaults: `read_pattern` (readable patterns), `read_argument`
+(read as an expression, for its value) and `seen_by` (every file). `internal` and
+`shared` declare `define` hooks instead of reserving a `set` word for visibility or
+shared names.
+
+### 4.3 Reading rules
+
+- **Scope.** Where several files define the same phrase, the line's scope says which
+  one is read; with none, it is an error, never a silent pick. A scope is a file named
+  as `use` names it (used if not yet), or a library folder. A statement's `does` sets
+  it in `self["entry"]["scope"]` for the rest of its `does` and the lines under it:
+  `in the scope of web/http`, or `in the scope of io/audio, LINE`. A definition's own
+  lines are in their own scope.
+- **Kept arguments.** `read_argument` may keep an argument as a `Line` — its text and
+  the file it was written in (the flag `later`: `set arguments to kept`). The body
+  runs it there later, as often as needed (`the value of A0`). The web server keeps
+  pages and APIs this way, in def.
+- **Coloring.** The editor colors the kind word, the name, field names, a statement's
+  `words`, and a `does` body in its language. It also takes keyword colors from the
+  entries, so a new modifier or statement is colored wherever it is used.
+
+## 5. Cycles and hooks
+
+An entry can add behavior at fixed points without changing the interpreter. There is
+no global hook registry: a hook lives on the entry that declared it, or on the
+definition it was applied to.
+
+```
+hook CYCLE PHASE in LANGUAGE
+    ...body...
+```
+
+Declaring a hook does nothing by itself. It becomes active in one of these ways:
+
+- A modifier in front of a line: `watched use part` (a `file` hook), `watched say 1`
+  (a `line` hook), `watched def double A0` (a `define` hook around creating it; the
+  modifier's other hooks go on the new definition).
+- A flag or language written on a definition line, such as `[marked]` or `python`:
+  its hooks go on the new definition and run when it runs.
+- A statement's own hooks act on its `does`, declared next to them.
+
+For a definition line, `define` hooks run around making the definition; `call`, `body`,
+`line` and `scope` hooks are stored on it and run when it runs. That includes its
+body's lines and `own_variables`.
+
+| Cycle | Wraps |
+|---|---|
+| `file` | reading a used file, including `reload` |
+| `define` | making a definition, or running a modifier-prefixed name line |
+| `call` | a definition call |
+| `body` | running its body |
+| `scope` | a variable scope: a statement's, or `own_variables` |
+| `line` | a statement or expression as it runs |
+
+A cycle runs `start` hooks before the operation, then `end` hooks if it succeeds, or
+`error` hooks if it raises. `start` hooks run in application order; `end` and `error`
+unwind in reverse. The engine restores variables, answers, entries and scopes in
+`finally`, whether or not a hook failed.
+
+`self["cycle"]` is the cycle running now, or `None`:
+
+```
+{ "name", "phase", "text", "definition", "variable", "file", "owner",
+  "state", "error", "depth" }
+```
+
+`file` is what the cycle is about; `owner` is the declaration that supplied the hook,
+for example `local_time/timed`. They are different fields and both stay; `self["entry"]`
+cannot replace `owner`. `state` is a dict of dicts, one per owner: scratch space for a
+hook to pass values to its later phases. Every other cycle field is read-only.
+
+A `define` hook sees the new definition in `self["cycle"]["definition"]`; on a
+modifier-prefixed name line it sees the name in `self["entry"]["name"]` and
+`self["cycle"]["variable"]`, which tells a name line from a definition line. While a
+hook runs, the lines it runs and the definitions it calls do not start new cycles;
+the guard stops a hook from recursing into itself. A line hook also runs on lines a
+build replays; alias lines a library ran while the build was made are not replayed as
+runtime lines.
+
+## 6. Where every item goes
 
 | Today | Kind | Written | Kernel path | Lives in |
 |---|---|---|---|---|
@@ -194,87 +291,9 @@ statement comment
 | `self.share`, `self.variables`, `self.store`, … | the tree | `kernel[…]` | | |
 
 **Built in:** only the language `python` (the Python at the bottom: the def language
-and core's words) and the statement `use` (it loads the libraries). Everything else is an entry of a library, one file each:
-`language/`, `flag/`, `statement/`, `modifier/`; core uses them all first. The guide
-covers only the interpreter: its listings declare the entries they use.
-
-## 4. Decided (the suggested answers; change any)
-
-1. **Keys are strings**, not an enum: a library can add an entry without a change to
-   the kernel.
-2. **The kinds are fixed** (`language`, `flag`, `modifier`, `statement`); what is in each
-   kind is open.
-3. **Modifiers stack**, in any order, each applied in turn: `internal shared …`.
-4. **Flags are general**: every language takes every flag.
-5. **Who may change an entry:** any file may add one. Replacing an existing entry needs
-   an explicit replace, never a silent one, and the editor shows where it was replaced:
-   the field `replaces FILE`, naming the file that declared it. Built-in entries can't
-   be replaced.
-
-## 5. What it changes
-
-| Where | How much |
-|---|---|
-| **deflang** | the reader (line kinds, entries, `language[flags]`), the kernel tree, the Python API, `check`, the guide (chapters 2, 4, 5, 6 and the appendix) |
-| **deflang-lib** | 48 `def python` → `python`; 21 `def python as written` → `python[written]`; 4 `def as written` → `def[written]`; 6 `def html`, 6 `def css`, 2 `def javascript` → `html`, `css`, `javascript`; the 3 `language` lines get their fields; one library per kind, one file per entry: `language/` (`html.def`, `css.def`, `javascript.def`) and `modifier/` (`shared.def`, `internal.def`, used by core) |
-| **deflang-sample** | the same rewriting in the samples, and the tests |
-| **deflang-editor** | reading the new line shapes, `[flags]` and entries; keyword colors from the entries; hover help from their comment lines |
-
-The rewriting of `.def` files is mechanical: a script can do it, and every test,
-sample and guide listing must give the same results before and after.
-
-## 6. Steps
-
-1. **This design**, reviewed.
-2. **The new line shapes**: `language[flags] pattern`, entries (`language`, `flag`,
-   `modifier`, `statement`), `internal def`, with the kernel tree behind them, and
-   `shared` and `internal` as entries.
-3. **The Python API** on the tree, in place of `self.share`, `self.variables`, ….
-4. **`def` and the statements in libraries:** `def` declared in the language library (`language def`), and statements moved
-   into libraries (`use` last: it loads the libraries).
-
-## 7. Decided in review
-
-- **"variable"** stays the word (no "state").
-- **A pattern** is always separated by at least one space, so `[` right after the
-  language is its flags, and a `[` after a space belongs to the pattern.
-- **`language`** stays the word (no `lang`); `flag`, `modifier` and `statement` declare
-  the other kinds the same way.
-- **An entry's first line** is its kind and a one-word name; a statement's words are
-  its `words` field. Brackets mean flags only.
-- **Coloring** sets an entry's parts apart (section 2).
-- **`does in LANGUAGE`**, required: `does` is open to any language. What it acts on
-  is in `self["entry"]`, decided by where the entry stands; there is no `applies to`.
-- **Entries in def**: a `does in def` is commands with no subject (`allow only in the
-  file`), acting on what the entry acts on. The `entry` library holds their Python.
-- **The fields** per kind are in section 2: `words` (statements and flags), `editor`,
-  `replaces`. A flag is written by its `words`; there is no `takes`. A language has no
-  `flags` field: every language takes every flag. `does in LANGUAGE[FLAGS]` says how
-  the entry's own body gets its arguments.
-- **The Python API** (step 3): what the interpreter has is the tree, `self["…"]`;
-  what it does are methods. `self.share`, `self.alias`, `self.lookup`,
-  `self.file_path` and `self.store(name)` are gone.
-- **The flag `as written` is named `written`**, one word like every entry's name:
-  `def[written] repeat A0 times : A1`. Its hover says what it means: the def gets its
-  arguments as they are written, not their values.
-- **Scopes**: where several files define the same phrase (the same fixed words in the
-  same places), the line's scope says which one is read; with none, it is an error,
-  never a silent pick. A scope is a file, named the way `use` names it (used if it
-  isn't yet), or a library's folder. A statement's `does` sets it in
-  `self["entry"]["scope"]`, for the rest of its `does` and the lines under it: the
-  statement library's `in the scope of web/http`, with the lines under it, or
-  `in the scope of io/audio, LINE`. A definition's own lines are in their own scope.
-- **Lines kept for later**: a definition's `read_argument` may keep an argument as a
-  `Line`, its text with the file it was written in (the flag `later`: `set arguments
-  to kept`); the body runs it there later, as often as it needs (`the value of A0`).
-  The web server keeps its pages and apis this way, in def.
-- **A pattern's argument with a symbol right after it** (`A0 and A1, as A2`) is the
-  argument, then the symbol.
-- **Libraries with one job each** (deflang-lib): every library does one thing, and each
-  of its files uses what it needs, so it works and checks on its own. `core` is a
-  bundle of the everyday ones, used in the order that decides how a line is read. A
-  library never decides where its inputs come from: the server takes its port from
-  `server on port`, and the program says where that comes from.
+and core's words) and the statement `use` (it loads the libraries). Everything else
+is one library entry per file in `language/`, `flag/`, `modifier/` and `statement/`;
+`core` uses them all first. The guide declares the entries its listings use.
 
 ## 7. Compiled runs
 
@@ -282,18 +301,41 @@ sample and guide listing must give the same results before and after.
 `build/NAME.defbuild` (plus a JSON manifest of the files it read). The artifact holds
 the same kernel state the interpreter builds in memory: definitions, aliases, entries,
 file settings and the modes of the definitions' three hooks. Its lines are the program
-lines that still have to run; `def-lang run` loads the artifact and replays them through
+lines that still have to run. `def-lang run` loads the artifact and replays them through
 the same `Execute`, parser and evaluator, in the files they were read from. There is
 no second language implementation.
 
 `run` uses a fresh build when there is one; `--compiled` requires one, `--interpreter`
 ignores it, and `--debug` reads the sources in debug mode. `check` always reads the
-sources. A build is stale when any file it read has changed. Library-local functions
-(`written`, `regex`, `later`, `internal`) are kept as hook modes, and compiled Python
-bodies (including hooks) are rebuilt from their source when loaded.
+sources. A build is stale when any file it read has changed.
 
 A statement with `reading yes` runs while a build is read, because how the following
 lines are read depends on it: `comment is`, `argument is`, `indent`, and `in the scope
 of`. Other statements (`error`, `` `…` ``, …) and expressions are recorded and run
-only when the artifact runs. Builds do not capture runtime values or writes back to
+only when the artifact runs. Builds do not capture runtime values or write back to
 themselves: edits and generated definitions change the live snapshot, not the file.
+
+Library-local functions (`written`, `regex`, `later`, `internal`) are kept as hook
+modes. Hooks are `Definition` objects, so they travel in the build; compiled Python
+bodies, including hooks, are rebuilt from their source when loaded. `file` and `define`
+hooks ran when the build was made. `call`, `body`, `line` and `scope` hooks run again
+on replayed runtime lines, including lines a modifier prefixed.
+
+## 8. Work plan
+
+| Where | How much |
+|---|---|
+| **deflang** | the reader (line kinds, entries, `language[flags]`), the kernel tree, the Python API, `check`, the guide (chapters 2, 4, 5, 6 and the appendix) |
+| **deflang-lib** | 48 `def python` → `python`; 21 `def python as written` → `python[written]`; 4 `def as written` → `def[written]`; 6 `def html`, 6 `def css`, 2 `def javascript` → `html`, `css`, `javascript`; the 3 `language` lines get their fields; one library per kind, one file per entry |
+| **deflang-sample** | the same rewriting in the samples, and the tests |
+| **deflang-editor** | reading the new line shapes, `[flags]` and entries; keyword colors from the entries; hover help from their comment lines |
+
+The rewriting of `.def` files is mechanical: a script can do it, and every test,
+sample and guide listing must give the same results before and after.
+
+1. **This design**, reviewed.
+2. **The new line shapes**: `language[flags] pattern`, entries, `internal def`, with
+   the kernel tree behind them, and `shared` and `internal` as entries.
+3. **The Python API** on the tree, in place of `self.share`, `self.variables`, ….
+4. **`def` and the statements in libraries**: `def` declared in the language library,
+   and statements moved into libraries (`use` last: it loads the libraries).
