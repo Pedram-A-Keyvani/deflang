@@ -99,6 +99,15 @@ Hello, world!
   and many more words ([8.2](#82-libraries)). This guide's listings make their own
   instead, to show how they work.
 
+You can build a program ahead of time and run that build:
+
+```console
+def-lang compile hello
+def-lang run --compiled hello
+```
+
+See [8.4](#84-compiled-builds) for what a build is and when `run` uses one.
+
 ### 1.3 The Console
 
 ```console
@@ -1077,6 +1086,36 @@ shapes = { from = "my-libraries/shapes", link = true }
   own `libraries.toml` lists.
 - It works on the program in the current folder; `--into FOLDER` picks another.
 
+### 8.4 Compiled Builds
+
+```console
+def-lang compile hello                 # hello/main.def → build/hello.defbuild
+def-lang compile hello -o OUT          # OUT/hello.defbuild, or exactly OUT if it ends in .defbuild
+def-lang run --compiled hello          # require a fresh build
+def-lang run --interpreter hello       # read the sources instead
+```
+
+`def-lang run hello` uses a build automatically when there is a fresh one; otherwise
+it reads the sources. `--compiled` refuses to run if the build is missing or stale,
+`--interpreter` ignores the build, and `--debug` reads the sources in debug mode.
+`check` never uses a build.
+
+While compiling, definitions, entries, imports and statements are read to build the
+language; other expressions and statements are recorded, not evaluated. Compiling
+therefore neither prints nor starts anything.
+
+A build is an ahead-of-time snapshot of the same kernel state the interpreter would
+have: the definitions, entries, aliases and files it read, plus the lines that still
+have to run and the files they came from. It is not a native executable. A Python body
+is kept as its source lines and compiled when the build is loaded, the same way the
+interpreter compiles it on its first call.
+
+A `.defbuild.json` manifest next to the artifact records the source files and their
+mtimes. The build is stale as soon as one of them changes, so the next `run` reads the
+sources again until you compile once more. Sources include the `.def` files read from
+libraries. The command does not build adapters or other code written outside
+def-lang; that has to be built by its own toolchain.
+
 ---
 
 ## 9. Errors and Checking
@@ -1220,7 +1259,8 @@ changed as `self[...]`; what it does are its methods.
 
 | File | Does |
 |---|---|
-| `__main__.py` | the command: console, run, check, install |
+| `__main__.py` | the command: console, run, compile, check, install |
+| `build.py` | builds: `def-lang compile`, the `.defbuild` artifact and its freshness manifest |
 | `execute.py` | reads lines: statements, entries, modifiers, definitions, `use`, variables, calls |
 | `kernel.py` | the kernel: the kinds of entry, their fields, the tree's keys |
 | `tree.py` | reads a line into a tree: which definition wraps which |
