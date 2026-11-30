@@ -17,6 +17,11 @@ of the libraries in deflang-lib, each described in its README.
 | [deflang-sample](https://github.com/Pedram-A-Keyvani/deflang-sample) | sample programs (hello world to a website), and the tests of the interpreter and the libraries |
 | [deflang-editor](https://github.com/Pedram-A-Keyvani/deflang-editor) | the VS Code extension: colors, hover, Ctrl+click, IntelliSense, errors as you type; it finds or installs the interpreter |
 
+**Start here:** [ONBOARDING.md](ONBOARDING.md) is a step-by-step path for a developer
+new to def-lang, with exercises and expected results. [STYLE.md](STYLE.md) collects the
+conventions for naming, reading order, arguments, variables, entries and hooks. Both
+use only this interpreter, deflang-lib, the samples and the editor.
+
 **Contents**
 
 1. [Getting Started](#1-getting-started)
@@ -56,6 +61,7 @@ alias def-lang='PYTHONPATH=FOLDER python3 -m deflang'
 
 - `PYTHONPATH` is the same `FOLDER`: the one that holds `deflang`.
 - Put this line in `~/.bashrc` to have `def-lang` in every terminal.
+- [ONBOARDING.md](ONBOARDING.md) walks through this setup with a first program and exercises.
 
 Where global libraries go (optional; [8.2](#82-libraries)):
 
