@@ -13,17 +13,18 @@ declared in `.def` files. A program is a small vocabulary plus sentences written
 
 ## 1. Set up
 
-Needs Python 3.11 or newer; nothing to install for the interpreter itself.
+Requires Python 3.11 or newer. From the interpreter repository root, create and
+activate a virtual environment, then install def-lang:
 
 ```console
-git clone https://github.com/Pedram-A-Keyvani/deflang.git ~/code/deflang
-alias def-lang='PYTHONPATH=$HOME/code python3 -m deflang'
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./deflang
 ```
 
-Put the `alias` line in `~/.bashrc` (or `~/.zshrc`) and open a new terminal.
+Keep the environment active while following this guide.
 
-Libraries live globally by default in `~/.def-lang/libraries`. A program's
-`libraries.toml` says which versions it uses; install them once, inside the program's
+Each program's `libraries.toml` lists its libraries. Install them from the program
 folder:
 
 ```console
@@ -32,8 +33,7 @@ def-lang install
 def-lang run .
 ```
 
-`def-lang` can also be launched as `python3 -m deflang` from the folder that holds
-`deflang`, with `PYTHONPATH` pointing at that folder.
+See the [README](README.md#install) for other installation options.
 
 ---
 
@@ -270,7 +270,7 @@ python3 -m unittest discover -s tests
 | `deflang-sample/black-jack/` | short sentences that read close to English |
 | `deflang-sample/website/` | components: one file with HTML, CSS, JavaScript and def-language data; `in the scope of` |
 | `deflang-lib/ENTRIES.md` | writing your own languages, flags, modifiers and statements |
-| `deflang/README.md` | the full reference: lines, values, patterns, entries, variables, reading rules |
+| `deflang/README.md` | installation, common commands and links to the language guides |
 | `deflang/KERNEL-EXTENSIONS.md` | hooks: behavior added at defined points of a definition's life |
 
 When you start extending the language, read `STYLE.md` next: it collects the rules

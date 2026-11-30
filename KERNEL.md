@@ -1,12 +1,12 @@
-# The kernel
+# Kernel reference
 
 **Status:** reviewed and implemented through the rollout in section 8.
 
-**Goal.** The interpreter keeps one tree, the **kernel**. Libraries add words to it as
-**entries**, so the interpreter's own vocabulary stays fixed and small: only `python`
-and `use`. This replaces fixed methods such as `self.share` with tree data and hooks.
+The interpreter keeps one state tree, the **kernel**. Libraries add words as
+**entries**; the built-in vocabulary is `python` and `use`. This reference describes
+how lines are read, where state lives, and how hooks extend interpreter behavior.
 
-Read the design in three parts:
+Use these sections as a reference:
 
 1. **Words** are declared as entries in library files (sections 2 and 4).
 2. **State** lives in `self[...]`; actions are methods (section 3).

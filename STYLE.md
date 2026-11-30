@@ -1,8 +1,7 @@
 # Writing def-lang: a style guide
 
-Conventions for programs and libraries built on `deflang/`, `deflang-lib/`,
-`deflang-sample/` and `deflang-editor/`. Read `ONBOARDING.md` first if you have not
-written a def-lang program yet.
+Practical conventions for def-lang programs and libraries. Read [ONBOARDING.md](ONBOARDING.md)
+first if you are new to the language.
 
 The goal is a vocabulary whose lines read like sentences and whose meaning is obvious
 from the words on the line. Every rule below exists to protect that.
