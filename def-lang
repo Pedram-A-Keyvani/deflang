@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+SOURCE=$0
+while [ -L "$SOURCE" ]; do
+    DIRECTORY=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+    LINK=$(readlink "$SOURCE")
+    case "$LINK" in
+        /*) SOURCE=$LINK ;;
+        *) SOURCE=$DIRECTORY/$LINK ;;
+    esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+
+PARENT=$(dirname -- "$ROOT")
+PYTHONPATH="$PARENT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m deflang "$@"

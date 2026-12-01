@@ -10,6 +10,7 @@
     python -m deflang check FILE.def | FOLDER  list its errors without running it
                                                (--json for editors; --text FILE: FILE's
                                                text is read from stdin, saved or not)
+    python -m deflang explain PROGRAM LINE    show how one expression is parsed
     python -m deflang install URL#FOLDER       install a library from a git repo into the project
                                                (libraries/), with the libraries it uses
     python -m deflang install URL#FOLDER --global   the same, into the global folder
@@ -104,6 +105,20 @@ def compile_command(rest: list):
     return 0
 
 
+def explain_command(rest: list):
+    import json
+    from deflang.check import explain as explain_program
+    if len(rest) != 2:
+        print(__doc__.strip())
+        return 2
+    file = program_file(rest[0]).resolve()
+    if not file.is_file():
+        raise DefException(f"no program {file}")
+    result = explain_program(file, program_folder(file), rest[1])
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
 def program_folder(file: Path) -> Path:
     """The program a file belongs to: the nearest folder up with a main.def or a
     libraries.toml, so its imports find the program's libraries."""
@@ -189,6 +204,8 @@ def main(arguments=None):
             return compile_command(rest)
         if command == "check":
             return check(rest)
+        if command == "explain":
+            return explain_command(rest)
         if command == "install":
             program = Path.cwd()
             if "--into" in rest:

@@ -477,40 +477,46 @@ class Execute:
         files its `does` puts in self["entry"]["scope"] are the scope of the rest of its
         `does` and of the lines under it."""
         self._reading_statement = False
+        matches = []
         for entry in self.kernel["statement"].values():
             if entry.words is not None and (found := entry.words.matches(line)):
-                self._reading_statement = entry.reading
-                if self.compiling and not self._acting and not entry.reading:
-                    # a runtime statement: recorded by _line, replayed when the build runs
-                    self._answer = True  # its lines under it are read too
-                    return None, False
-                acts_on = {"scope": []}
-                scope = (level, acts_on["scope"])
-                self._scope_levels = self._scope_levels + [scope]
+                matches.append((entry, found))
+        if len(matches) > 1:
+            names = ", ".join(f"statement {entry.name}" for entry, _ in matches)
+            raise DefException(f"'{line}' matches more than one statement ({names}); make their words distinct")
+        for entry, found in matches:
+            self._reading_statement = entry.reading
+            if self.compiling and not self._acting and not entry.reading:
+                # a runtime statement: recorded by _line, replayed when the build runs
+                self._answer = True  # its lines under it are read too
+                return None, False
+            acts_on = {"scope": []}
+            scope = (level, acts_on["scope"])
+            self._scope_levels = self._scope_levels + [scope]
 
-                def act():
-                    return self._do(entry, acts_on, found[0].arguments)
+            def act():
+                return self._do(entry, acts_on, found[0].arguments)
 
-                try:
-                    if self.compiling or self.checking or self._in_hook:
-                        return act()  # reading, or a hook body: no cycles to run
-                    line_on = self._has_hooks("line", None, hooks)
-                    scope_on = self._has_hooks("scope", None, hooks)
-                    if line_on:
-                        with self.cycle("line", text=line, level=level, kind="statement", hooks=hooks):
-                            if scope_on:
-                                with self.cycle("scope", text=line, scope=acts_on["scope"],
-                                                variables=self._variables, hooks=hooks):
-                                    return act()
-                            return act()
-                    if scope_on:
-                        with self.cycle("scope", text=line, scope=acts_on["scope"],
-                                        variables=self._variables, hooks=hooks):
-                            return act()
-                    return act()
-                finally:
-                    if not acts_on["scope"]:
-                        self._scope_levels = [s for s in self._scope_levels if s is not scope]
+            try:
+                if self.compiling or self.checking or self._in_hook:
+                    return act()  # reading, or a hook body: no cycles to run
+                line_on = self._has_hooks("line", None, hooks)
+                scope_on = self._has_hooks("scope", None, hooks)
+                if line_on:
+                    with self.cycle("line", text=line, level=level, kind="statement", hooks=hooks):
+                        if scope_on:
+                            with self.cycle("scope", text=line, scope=acts_on["scope"],
+                                            variables=self._variables, hooks=hooks):
+                                return act()
+                        return act()
+                if scope_on:
+                    with self.cycle("scope", text=line, scope=acts_on["scope"],
+                                    variables=self._variables, hooks=hooks):
+                        return act()
+                return act()
+            finally:
+                if not acts_on["scope"]:
+                    self._scope_levels = [s for s in self._scope_levels if s is not scope]
         return _NOT_A_STATEMENT
 
     def _modifiers(self, line: str):

@@ -14,7 +14,7 @@ import re
 
 from deflang.definition import SLOT_REGEX
 from deflang.exception import DefException
-from deflang.tree import Call, Name
+from deflang.tree import Call, Literal, Name
 from deflang.values import Line
 
 _VARIABLES = r"""self\[\s*["']variables["']\s*\]"""
@@ -134,3 +134,51 @@ def check(path, program_dir, texts=None):
     text = engine.texts[path] if path in engine.texts else path.read_text()
     engine._read(path, text.splitlines())
     return sorted(engine.problems, key=lambda p: (str(p[0]), p[1])), sorted(engine._imported)
+
+
+def explain(path, program_dir, line: str):
+    """Read a program's definitions, then explain the expression tree for one line."""
+    from deflang.execute import Execute
+    engine = Execute()
+    engine.checking = True
+    engine.program_dir = program_dir
+    path = path.resolve()
+    engine._imported.add(path)
+    engine._read(path, path.read_text().splitlines())
+    modifiers, rest = engine._modifiers(line)
+    statements = [] if modifiers else [
+        (entry, found)
+        for entry in engine.kernel["statement"].values()
+        if entry.words is not None and (found := entry.words.matches(rest))
+    ]
+
+    def describe(node):
+        if isinstance(node, Literal):
+            return {"kind": "literal", "value": repr(node.value)}
+        if isinstance(node, Name):
+            return {"kind": "name", "name": node.name}
+        if isinstance(node, Call):
+            definition = node.definition
+            return {
+                "kind": "call",
+                "phrase": definition.source,
+                "language": definition.language,
+                "defined_in": str(definition.file) if definition.file else "<typed>",
+                "text": node.text,
+                "arguments": [describe(argument) if not isinstance(argument, str)
+                              else {"kind": "written", "text": argument}
+                              for argument in node.arguments],
+            }
+        return {"kind": "unknown"}
+
+    result = {"line": line, "modifiers": [entry.name for entry in modifiers],
+              "definitions_loaded": [str(file) for file in sorted(engine._imported)]}
+    if len(statements) == 1:
+        entry, found = statements[0]
+        result.update(kind="statement", statement=entry.name,
+                      arguments=[repr(argument) for argument in found[0].arguments])
+    elif len(statements) > 1:
+        result.update(kind="ambiguous", statements=[entry.name for entry, _ in statements])
+    else:
+        result.update(kind="expression", tree=describe(engine._parser.parse(rest)))
+    return result

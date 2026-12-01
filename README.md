@@ -23,32 +23,30 @@ git clone https://github.com/Pedram-A-Keyvani/deflang.git
 cd deflang
 ```
 
-From the repository root, create a virtual environment and install the interpreter:
+Install a user-local `def-lang` command from the repository root:
 
 ```console
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install ./deflang
+./install.sh
 ```
 
-The `def-lang` command is available while the environment is active. Check it with:
+The installer adds a launcher to `~/.local/bin`; it runs this checkout directly
+with Python and does not use pip or require `python3-venv`:
 
 ```console
-def-lang
+~/.local/bin/def-lang
+~/.local/bin/def-lang explain my-program "2 + 3"
 ```
 
-To run directly from the checkout without installing, run this from the repository
-root:
+If `~/.local/bin` is not on your `PATH`, the installer prints the command to add
+it. You can also run the checkout launcher directly without installing:
 
 ```console
-PYTHONPATH=. python3 -m deflang
+/path/to/deflang/def-lang
+/path/to/deflang/def-lang explain my-program "2 + 3"
 ```
 
-For convenience, define an alias, replacing `PATH_TO_CODE` with the repository root:
-
-```sh
-alias def-lang='PYTHONPATH=PATH_TO_CODE python3 -m deflang'
-```
+The `def-lang` commands below assume the installer has added `~/.local/bin` to
+your `PATH`, or that you run them from an environment where the command is available.
 
 ## Run a program
 
@@ -90,12 +88,17 @@ libraries are copied under `libraries/`; commit `libraries.toml` with your progr
 
 ## Common commands
 
-```console
-def-lang run PROGRAM       # run a program folder or .def file
-def-lang check PROGRAM     # check it without running it
-def-lang compile PROGRAM   # create an optional build
-def-lang install           # install libraries listed in libraries.toml
-```
+| Command | Example | What it does |
+|---|---|---|
+| `run` | `def-lang run my-program` | Runs `my-program/main.def`. You can also pass a `.def` file. |
+| `check` | `def-lang check my-program` | Reads the program and reports errors without running its ordinary program lines. Add `--json` for JSON output. |
+| `explain` | `def-lang explain my-program "2 + 3"` | Shows the expression’s phrase tree, definitions, and argument readings as JSON. |
+| `compile` | `def-lang compile my-program` | Writes an optional build to `my-program/build/main.defbuild`. Use `-o PATH` to choose another output path. |
+| `install` | `def-lang install https://github.com/Pedram-A-Keyvani/deflang-lib.git#core` | Installs the core library into the current project. With no source argument, installs libraries already listed in `libraries.toml`. |
+| `setup` | `def-lang setup --global-folder ~/my-deflang-libraries` | Sets the folder used for globally installed libraries. |
+
+To run a single file, for example, use `def-lang run my-program/main.def`. To
+check a file as JSON, use `def-lang check my-program --json`.
 
 To install a library into a shared global folder, add `--global` to its install
 command. The default is `~/.def-lang/libraries`. Change it with:
@@ -103,6 +106,12 @@ command. The default is `~/.def-lang/libraries`. Change it with:
 ```console
 def-lang setup --global-folder PATH
 ```
+
+`explain` reads the program's definitions and prints JSON showing which phrases
+the expression uses, where they were defined, and how their arguments were read.
+It also identifies matching statements and modifiers. Like `check`, reading a
+program can run statements marked `reading yes` and other extension code used to
+define its language; use it only with trusted program sources.
 
 ## Learn the language
 
