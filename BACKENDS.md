@@ -19,10 +19,13 @@ translation is not the goal.
 
 ## One def-lang kernel, several body adapters
 
-There is one def-lang kernel implementation for a running program. It reads
-`.def` files, resolves phrases, applies modifiers and flags, runs statements and
-hooks, owns values and variables, and manages scopes. A body-language adapter
-does not implement those language rules or parse def-lang source.
+There is one set of def-lang semantics for a running program. The current Python
+kernel reads `.def` files, resolves phrases, applies modifiers and flags, runs
+statements and hooks, owns values and variables, and manages scopes. A
+body-language adapter does not implement those language rules or parse def-lang
+source. A future native build may replace the Python implementation with a
+compiled runtime for those same semantics; it must not create a Rust-specific,
+Go-specific, or other per-body-language kernel.
 
 Each adapter implements a small lifecycle:
 
@@ -73,19 +76,37 @@ promise that every language can be ahead-of-time compiled with identical costs.
 
 ## Native application output
 
-The preferred compiled artifact is a native executable containing the compiled
-def-lang program, its kernel/runtime support, and its compiled body-language
-implementations. The frontend resolves phrases, modifiers, statements, and
-hooks before code generation where their behavior is static. The native backend
-emits machine code for those operations and links compatible body objects into
-the same application. Calls between bodies use direct calls or a small in-process
-ABI; they do not cross a process boundary.
+There are two distinct milestones. A native body adapter can compile selected
+definition bodies to machine code while the current Python kernel still handles
+phrases and runtime behavior. This accelerates those bodies, but the application
+still needs Python. The user's eventual goal—one native executable—also needs a
+native def-lang runtime. Compiling the current Python files or only the bodies
+cannot produce that on its own.
+
+For the full native build, the frontend should resolve source into one canonical
+def-lang representation (IR): definitions and their phrase patterns, flags,
+modifiers, statements, hooks, scopes, variable operations, language-body
+references, source locations, and the dynamic operations that remain. The
+existing Python kernel remains the behavioral reference while the IR is
+introduced. A native kernel backend lowers that IR to machine code and links
+body functions compiled by the selected adapters. Thus `language rust` changes
+how a definition body is compiled; it does not select or generate a Rust
+def-lang kernel.
+
+The native executable contains the lowered def-lang runtime and compatible
+body implementations. Phrase matching, variable access, hooks, and modifiers
+run in the compiled runtime. Body-to-kernel callbacks use a small in-process
+ABI; they do not start another process. Static semantics should compile directly
+to machine code. If a program defines or changes behavior at runtime, the build
+must either compile that operation into the runtime, JIT-compile it, or require
+an explicitly selected runtime mode.
 
 At build time, each language adapter receives a body plus its def-lang call
 contract and returns native code or a clear “cannot compile this body” result.
-The linker records target architecture, operating system, ABI version, adapter
-versions, dependencies, and source maps. A compiled app may bundle any required
-runtime libraries; its file layout is an implementation detail.
+The kernel backend receives the canonical IR. The linker records target
+architecture, operating system, ABI version, adapter versions, dependencies,
+and source maps. A compiled app may bundle any required runtime libraries; its
+file layout is an implementation detail.
 
 Def-lang supports definitions and behavior changes while a program runs. Static
 builds must preserve those semantics through one of these explicit paths:
@@ -161,13 +182,18 @@ developers should put meaningful work in each body.
 ## Rollout
 
 1. Specify the body host context and value/error contract from existing Python
-   body behavior.
+   body behavior. `BodyHost` is the first implementation of this boundary; its
+   C ABI still needs a real adapter to validate it.
 2. Refactor Python execution behind the adapter lifecycle without changing its
    semantics; this becomes the reference adapter.
-3. Add one native adapter, starting with Rust, that prepares and calls bodies
-   through an in-process ABI while using the same def-lang kernel.
-4. Add conformance examples that exercise `language`, modifiers, statements,
-   hooks, scopes, errors, and callbacks across body languages.
-5. Add C#, Go, JavaScript, and other adapters as native toolchains or runtimes
-   permit. Each adapter must pass the same conformance checks and state whether
+3. Add one native body adapter, starting with Rust, and measure body calls and
+   callbacks while the existing kernel remains the host.
+4. Introduce an explicit, serializable def-lang IR and check its behavior
+   against the Python kernel for phrases, modifiers, statements, hooks, scopes,
+   errors, and dynamic definitions.
+5. Lower that same IR into one native def-lang runtime. This is the step that
+   removes Python from a fully native executable; it is shared by all body
+   languages.
+6. Add C#, Go, JavaScript, and other adapters as their toolchains or runtimes
+   permit. Each adapter uses the shared call/value contract and reports whether
    it provides AOT, JIT, or runtime execution.
