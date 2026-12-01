@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from deflang.exception import DefException
@@ -16,6 +17,31 @@ from deflang.values import Code, Line
 IR_VERSION = 1
 PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
 ENTRY_KINDS = ("language", "flag", "modifier", "statement")
+_NO_FILE_FILTER = object()
+
+
+@dataclass
+class IRMatch:
+    """One IR phrase match, addressed by program definition and pattern indexes."""
+
+    definition: int
+    pattern: int
+    match: re.Match
+    ambiguous: tuple[str | None, ...] = ()
+
+    @property
+    def keyword_spans(self) -> frozenset[tuple[int, int]]:
+        named = set(self.match.re.groupindex.values())
+        return frozenset(
+            self.match.span(group)
+            for group in range(1, self.match.re.groups + 1)
+            if group not in named and self.match.start(group) != -1
+        )
+
+    @property
+    def arguments(self) -> list[str]:
+        names = sorted(self.match.re.groupindex, key=lambda name: int(name[1:]))
+        return [self.match.group(name).strip() for name in names]
 
 
 def _path(value):
@@ -272,6 +298,10 @@ def validate_ir(ir: dict) -> None:
         for key in ("source", "language"):
             if definition.get(key) is not None and type(definition[key]) is not str:
                 raise DefException(f"def-lang IR definition has invalid {key}")
+        if definition.get("visibility") not in ("everywhere", "file"):
+            raise DefException("def-lang IR definition has unsupported visibility")
+        if definition.get("file") is not None and type(definition["file"]) is not str:
+            raise DefException("def-lang IR definition has invalid source file")
         if not isinstance(definition.get("body"), list) or not all(
                 type(line) is str for line in definition["body"]):
             raise DefException("def-lang IR definition has invalid body lines")
@@ -422,12 +452,102 @@ class IRPhraseIndex:
                 found.setdefault(slot, []).append(pattern["pattern"])
         return found
 
-    def matching_patterns(self, text: str) -> list[tuple[int, int, re.Match]]:
-        """Run the stored regexes for the candidates; preserve definition order."""
+    def matching_patterns(self, text: str, *, file=_NO_FILE_FILTER) -> list[IRMatch]:
+        """Run candidate regexes and apply file-only visibility."""
         matches = []
         for definition_slot, pattern_indexes in self.candidate_patterns(text).items():
+            definition = self._definition_records[self._root_definitions[definition_slot]]
+            if (file is not _NO_FILE_FILTER and definition["visibility"] == "file"
+                    and definition["file"] != _path(file)):
+                continue
             for pattern_index in pattern_indexes:
                 match = self._compiled_patterns[definition_slot][pattern_index].fullmatch(text)
                 if match is not None:
-                    matches.append((definition_slot, pattern_index, match))
+                    matches.append(IRMatch(definition_slot, pattern_index, match))
+
         return matches
+
+    def ranked_matches(self, text: str, *, file=_NO_FILE_FILTER, scopes=()) -> list[IRMatch]:
+        """Order visible matches using the kernel's phrase precedence rules."""
+        candidates = self.matching_patterns(text, file=file)
+        if not candidates:
+            return []
+        spans = [match.keyword_spans for match in candidates]
+        kept = [match for match, fixed in zip(candidates, spans)
+                if not (fixed and any(fixed < other for other in spans))]
+        kept = [match for match in kept if not any(
+            _wraps(outer, match, text, self._definition_records, self._root_definitions)
+            for outer in kept if outer is not match
+        )]
+        kept = self._scope_matches(kept, scopes)
+        words = [match for match in kept if not match.keyword_spans]
+        rank = lambda match: (match.definition, match.pattern)
+        return sorted(words, key=rank) + sorted(
+            (match for match in kept if match.keyword_spans), key=rank
+        )
+
+    def _scope_matches(self, matches: list[IRMatch], scopes) -> list[IRMatch]:
+        groups = {}
+        for match in matches:
+            if match.keyword_spans:
+                argument_spans = tuple(
+                    match.match.span(name) for name in sorted(match.match.re.groupindex)
+                )
+                groups.setdefault((match.keyword_spans, argument_spans), []).append(match)
+
+        dropped, ambiguous = set(), {}
+        for group in groups.values():
+            files = {self._definition_file(match.definition) for match in group}
+            if len(files) < 2:
+                continue
+            scoped = [match for match in group
+                      if self._in_scope(self._definition_file(match.definition), scopes)] or group
+            dropped.update(id(match) for match in group if match is not scoped[0])
+            scoped_files = {self._definition_file(match.definition) for match in scoped}
+            if len(scoped_files) > 1:
+                ambiguous[id(scoped[0])] = tuple(sorted(scoped_files, key=lambda path: path or ""))
+        return [IRMatch(match.definition, match.pattern, match.match, ambiguous.get(id(match), ()))
+                for match in matches if id(match) not in dropped]
+
+    def _definition_file(self, definition_slot: int):
+        record = self._definition_records[self._root_definitions[definition_slot]]
+        return record["file"]
+
+    @staticmethod
+    def _in_scope(file, scopes) -> bool:
+        file_path = Path(file) if file is not None else None
+        for level in scopes:
+            for place in level:
+                place_path = Path(place)
+                if file_path == place_path or (
+                        file_path is not None and place_path.is_dir()
+                        and file_path.is_relative_to(place_path)):
+                    return True
+        return False
+
+
+def _edges(match: IRMatch) -> tuple[int, int]:
+    spans = match.keyword_spans
+    return min(start for start, _ in spans), max(end for _, end in spans)
+
+
+def _is_sentence(match: IRMatch, text: str, definitions: list, roots: list) -> bool:
+    definition = definitions[roots[match.definition]]
+    return (definition["argument_mode"] != "values" and len(match.keyword_spans) >= 2
+            and _edges(match)[0] == len(text) - len(text.lstrip()))
+
+
+def _wraps(a: IRMatch, b: IRMatch, text: str, definitions: list, roots: list) -> bool:
+    """Mirror tree.wraps(): brackets and leading sentence phrases wrap matches."""
+    a_spans, b_spans = a.keyword_spans, b.keyword_spans
+    if len(a_spans) < 2 or not b_spans or a_spans <= b_spans:
+        return False
+    first, last = _edges(a)
+    inside_first, inside_last = _edges(b)
+    if first <= inside_first and inside_last <= last:
+        return True
+    closing = inside_last >= len(text.rstrip()) and any(
+        start < end for start, end in b_spans
+    )
+    return (_is_sentence(a, text, definitions, roots)
+            and inside_first >= last and not closing)

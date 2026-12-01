@@ -1,0 +1,127 @@
+import copy
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from deflang.definition import Definition
+from deflang.build import compile_program, fresh, ir_artifact_for, manifest_for
+from deflang.execute import Execute
+from deflang.exception import DefException
+from deflang.ir import IRPhraseIndex, load_ir, lower_program, validate_phrase_index
+
+
+class IRPhraseIndexTests(unittest.TestCase):
+    def make_ir(self):
+        engine = Execute(output=lambda value: None)
+        definition = Definition(
+            source="python A0 sum A1",
+            language="python",
+            file=Path("/tmp/visible.def"),
+        )
+        definition.add_patterns("A0 sum A1", "A")
+        definition.visibility = "file"
+        definition.seen_by = lambda file: file == definition.file
+        engine.definitions.append(definition)
+        engine.kernel["aliases"]["plus"] = "sum"
+        return lower_program(engine)
+
+    def test_alias_index_regex_and_visibility(self):
+        ir = self.make_ir()
+        index = IRPhraseIndex(ir)
+
+        self.assertEqual(index.apply_aliases("2 plus 3"), "2 sum 3")
+        self.assertEqual(index.apply_aliases("2 plus 3", acting=True), "2 plus 3")
+        self.assertEqual(index.candidate_patterns("2 sum 3"), {0: [0]})
+        matches = index.matching_patterns("2 sum 3", file=Path("/tmp/visible.def"))
+        self.assertEqual([(match.definition, match.pattern) for match in matches], [(0, 0)])
+        self.assertEqual(matches[0].match.groupdict(), {"a0": "2", "a1": "3"})
+        self.assertEqual(index.matching_patterns("2 sum 3", file=Path("/tmp/other.def")), [])
+
+    def test_duplicate_phrases_follow_scope_then_report_ambiguity(self):
+        engine = Execute(output=lambda value: None)
+        for file in (Path("/tmp/lib1/main.def"), Path("/tmp/lib2/main.def")):
+            definition = Definition(source="python A0 greets", language="python", file=file)
+            definition.add_patterns("A0 greets", "A")
+            engine.definitions.append(definition)
+        index = IRPhraseIndex(lower_program(engine))
+
+        in_scope = index.ranked_matches(
+            "Nora greets", scopes=((Path("/tmp/lib2/main.def"),),)
+        )
+        self.assertEqual([match.definition for match in in_scope], [1])
+        self.assertEqual(in_scope[0].ambiguous, ())
+
+        out_of_scope = index.ranked_matches("Nora greets")
+        self.assertEqual([match.definition for match in out_of_scope], [0])
+        self.assertEqual(
+            out_of_scope[0].ambiguous,
+            ("/tmp/lib1/main.def", "/tmp/lib2/main.def"),
+        )
+        reference = engine._parser._ranked("Nora greets")
+        self.assertEqual([engine.definitions.index(match.definition) for match in reference], [0])
+        self.assertEqual(bool(reference[0].ambiguous), bool(out_of_scope[0].ambiguous))
+
+        scopes = ((Path("/tmp/lib2/main.def"),),)
+        engine._scope_base = scopes
+        reference = engine._parser._ranked("Nora greets")
+        ir_matches = index.ranked_matches("Nora greets", scopes=scopes)
+        self.assertEqual([engine.definitions.index(match.definition) for match in reference], [1])
+        self.assertEqual([match.definition for match in ir_matches], [1])
+        self.assertFalse(reference[0].ambiguous)
+        self.assertEqual(ir_matches[0].ambiguous, ())
+
+    def test_longer_fixed_phrase_wins(self):
+        engine = Execute(output=lambda value: None)
+        for source, pattern in (
+                ("python A0 alpha", "A0 alpha"),
+                ("python A0 alpha beta", "A0 alpha beta")):
+            definition = Definition(source=source, language="python")
+            definition.add_patterns(pattern, "A")
+            engine.definitions.append(definition)
+        index = IRPhraseIndex(lower_program(engine))
+
+        matches = index.ranked_matches("x alpha beta")
+        self.assertEqual([(match.definition, match.pattern) for match in matches], [(1, 0)])
+        reference = engine._parser._ranked("x alpha beta")
+        self.assertEqual(
+            [(engine.definitions.index(match.definition), match.pattern_index) for match in reference],
+            [(match.definition, match.pattern) for match in matches],
+        )
+
+    def test_rejects_incomplete_phrase_postings(self):
+        ir = self.make_ir()
+        broken = copy.deepcopy(ir)
+        broken["phrase_word_index"].pop("sum", None)
+        with self.assertRaises(DefException):
+            validate_phrase_index(broken)
+
+    def test_load_ir_checks_optional_manifest_digest(self):
+        ir = self.make_ir()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "program.ir.json"
+            path.write_text(json.dumps(ir), encoding="utf-8")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            loaded = load_ir(path, expected_sha256=digest)
+            self.assertEqual(loaded, ir)
+            with self.assertRaises(DefException):
+                load_ir(path, expected_sha256="0" * 64)
+
+    def test_compile_writes_loadable_json_sidecar(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "main.def"
+            program.write_text(
+                "python A0 sum A1\n    return a[0] + a[1]\n",
+                encoding="utf-8",
+            )
+            artifact = compile_program(str(program))
+            self.assertTrue(fresh(artifact))
+            ir_path = ir_artifact_for(artifact)
+            manifest = json.loads(manifest_for(artifact).read_text(encoding="utf-8"))
+            loaded = load_ir(ir_path, expected_sha256=manifest["ir_sha256"])
+            self.assertEqual(len(loaded["program_definitions"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

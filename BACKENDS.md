@@ -114,10 +114,12 @@ runner does not read a potentially large IR snapshot on each run. An IR consumer
 can pass the manifest digest to `load_ir()` for integrity checking and schema
 validation. `IRPhraseIndex` provides the same candidate filtering and regex
 matching over the loaded records without reconstructing Python `Definition`
-objects, and applies aliases in their recorded order. It is an indexing
-primitive, not a complete replacement parser: phrase ranking, scope resolution,
-expression parsing, and evaluation still belong to the kernel. Compare those
-behaviors with the Python reference before using IR for code generation.
+objects, applies aliases in their recorded order, and can filter file-only
+definitions when given the current file. Its `ranked_matches()` applies fixed
+word precedence, phrase wrapping, and duplicate resolution for supplied scopes.
+It is not a complete replacement parser: expression parsing, evaluation, and
+language-defined behavior still belong to the kernel. Compare those behaviors
+with the Python reference before using IR for code generation.
 
 The native executable contains the lowered def-lang runtime and compatible
 body implementations. Phrase matching, variable access, hooks, and modifiers
