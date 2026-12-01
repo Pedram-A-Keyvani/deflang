@@ -9,7 +9,12 @@ from deflang.definition import Definition
 from deflang.build import compile_program, fresh, ir_artifact_for, manifest_for
 from deflang.execute import Execute
 from deflang.exception import DefException
-from deflang.ir import IRPhraseIndex, load_ir, lower_program, validate_phrase_index
+from deflang.ir import (
+    IRCall, IRExpressionParser, IRLiteral, IRName, IRPhraseIndex,
+    evaluate_expression, load_ir, lower_program, validate_phrase_index,
+)
+from deflang.tree import Call as PythonCall, Literal as PythonLiteral
+from deflang.values import Line
 
 
 class IRPhraseIndexTests(unittest.TestCase):
@@ -38,6 +43,54 @@ class IRPhraseIndexTests(unittest.TestCase):
         self.assertEqual([(match.definition, match.pattern) for match in matches], [(0, 0)])
         self.assertEqual(matches[0].match.groupdict(), {"a0": "2", "a1": "3"})
         self.assertEqual(index.matching_patterns("2 sum 3", file=Path("/tmp/other.def")), [])
+
+    def test_expression_parser_builds_language_neutral_nodes(self):
+        parser = IRExpressionParser(self.make_ir())
+        call = parser.parse('"two" plus "three"')
+        self.assertIsInstance(call, IRCall)
+        self.assertEqual(call.text, '"two" sum "three"')
+        self.assertEqual(call.arguments, [IRLiteral("two"), IRLiteral("three")])
+        self.assertEqual(parser.parse("unbound name"), IRName("unbound name"))
+
+    def test_expression_parser_preserves_written_and_kept_arguments(self):
+        written_ir = self.make_ir()
+        written_ir["definition_records"][0]["argument_mode"] = "written"
+        written = IRExpressionParser(written_ir).parse("2 plus 3")
+        self.assertEqual(written.arguments, ["2", "3"])
+
+        kept_ir = self.make_ir()
+        kept_ir["definition_records"][0]["argument_mode"] = "kept"
+        kept = IRExpressionParser(kept_ir, file=Path("/tmp/visible.def")).parse("2 plus 3")
+        self.assertEqual(kept.arguments, [Line("2", Path("/tmp/visible.def")),
+                                          Line("3", Path("/tmp/visible.def"))])
+
+    def test_expression_evaluation_dispatches_nested_calls_to_kernel(self):
+        engine = Execute(output=lambda value: None)
+        for source, pattern in (
+                ("python A0 plus A1", "A0 plus A1"),
+                ("python A0 times A1", "A0 times A1")):
+            definition = Definition(source=source, language="python")
+            definition.add_patterns(pattern, "A")
+            engine.definitions.append(definition)
+        parser = IRExpressionParser(lower_program(engine))
+        phrase = "2 plus 3 times 4"
+        expression = parser.parse(phrase)
+        reference = engine._parser.parse(phrase)
+        self.assertIsInstance(reference, PythonCall)
+        self.assertEqual(engine.definitions.index(reference.definition), expression.definition)
+        self.assertIsInstance(reference.arguments[0], PythonLiteral)
+        self.assertIsInstance(reference.arguments[1], PythonCall)
+        self.assertEqual(reference.arguments[0].value, expression.arguments[0].value)
+        self.assertEqual(
+            engine.definitions.index(reference.arguments[1].definition),
+            expression.arguments[1].definition,
+        )
+
+        def call(definition, arguments, text):
+            return arguments[0] + arguments[1] if definition == 0 else arguments[0] * arguments[1]
+
+        result = evaluate_expression(expression, lookup={}, call=call)
+        self.assertEqual(result, 14)
 
     def test_duplicate_phrases_follow_scope_then_report_ambiguity(self):
         engine = Execute(output=lambda value: None)

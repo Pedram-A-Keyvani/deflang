@@ -4,6 +4,7 @@ The IR contains only data. It deliberately excludes Python closures and compiled
 regular-expression objects so a future kernel backend can consume it directly.
 """
 import hashlib
+import ast
 import json
 import math
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from deflang.exception import DefException
 from deflang.language import _literal_words
-from deflang.values import Code, Line
+from deflang.values import Code, Line, parse_number
 
 IR_VERSION = 1
 PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
@@ -42,6 +43,44 @@ class IRMatch:
     def arguments(self) -> list[str]:
         names = sorted(self.match.re.groupindex, key=lambda name: int(name[1:]))
         return [self.match.group(name).strip() for name in names]
+
+
+@dataclass
+class IRLiteral:
+    value: object
+
+
+@dataclass
+class IRName:
+    name: str
+
+
+@dataclass
+class IRCall:
+    definition: int
+    pattern: int
+    arguments: list
+    text: str
+    lost: bool = False
+
+
+def evaluate_expression(expression, *, lookup, call):
+    """Evaluate IR nodes through kernel-supplied name and phrase operations.
+
+    This keeps the tree and its recursive evaluation independent of Python
+    kernel internals. `lookup(name)` resolves variables; `call(index, args, text)`
+    dispatches a phrase through the active kernel and body-language adapter.
+    """
+    if isinstance(expression, IRLiteral):
+        return expression.value
+    if isinstance(expression, IRName):
+        return lookup(expression.name) if callable(lookup) else lookup[expression.name]
+    if isinstance(expression, IRCall):
+        arguments = [argument if isinstance(argument, str) else evaluate_expression(
+            argument, lookup=lookup, call=call
+        ) for argument in expression.arguments]
+        return call(expression.definition, arguments, expression.text)
+    raise DefException(f"cannot evaluate IR expression {type(expression).__name__}")
 
 
 def _path(value):
@@ -300,6 +339,10 @@ def validate_ir(ir: dict) -> None:
                 raise DefException(f"def-lang IR definition has invalid {key}")
         if definition.get("visibility") not in ("everywhere", "file"):
             raise DefException("def-lang IR definition has unsupported visibility")
+        if definition.get("argument_mode") not in ("values", "written", "kept"):
+            raise DefException("def-lang IR definition has unsupported argument mode")
+        if definition.get("pattern_mode") not in ("readable", "regex"):
+            raise DefException("def-lang IR definition has unsupported pattern mode")
         if definition.get("file") is not None and type(definition["file"]) is not str:
             raise DefException("def-lang IR definition has invalid source file")
         if not isinstance(definition.get("body"), list) or not all(
@@ -522,6 +565,126 @@ class IRPhraseIndex:
                 if file_path == place_path or (
                         file_path is not None and place_path.is_dir()
                         and file_path.is_relative_to(place_path)):
+                    return True
+        return False
+
+
+_STRING_SLOT = re.compile("(\\d+)")
+
+
+class IRExpressionParser:
+    """Parse expressions into IR nodes using the serialized phrase definitions.
+
+    This mirrors the Python parser's phrase and argument selection. It does not
+    evaluate calls or own variables; a kernel backend supplies those operations.
+    """
+
+    def __init__(self, ir: dict, *, variables=(), file=_NO_FILE_FILTER,
+                 scopes=(), acting: bool = False):
+        validate_ir(ir)
+        self.index = IRPhraseIndex(ir)
+        self._definitions = ir["definition_records"]
+        self._roots = ir["program_definitions"]
+        self.variables = variables
+        self.file = file
+        self.scopes = scopes
+        self.acting = acting
+
+    def parse(self, text: str):
+        if type(text) is not str:
+            raise DefException("IR expression parser expects text")
+        masked, strings = self._mask_strings(text)
+        masked = self.index.apply_aliases(masked, acting=self.acting)
+        return self._parse(masked, strings)
+
+    @staticmethod
+    def _mask_strings(text: str):
+        strings = []
+
+        def replace(match):
+            strings.append(match.group(1))
+            return f"{len(strings) - 1}"
+
+        masked = re.sub(r'"([^"]*)"', replace, text)
+        if '"' in masked:
+            raise DefException(f"missing closing quote in: {text.strip()}")
+        return masked, strings
+
+    @staticmethod
+    def _unmask(text: str, strings: list[str]) -> str:
+        return _STRING_SLOT.sub(lambda match: f'"{strings[int(match.group(1))]}"', text)
+
+    def _parse(self, text: str, strings: list[str]):
+        text = text.strip()
+        if not text:
+            return IRLiteral(None)
+        value = parse_number(text)
+        if value is not None:
+            return IRLiteral(value)
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                return IRLiteral(ast.literal_eval(self._unmask(text, strings)))
+            except (ValueError, SyntaxError):
+                pass
+        if (match := _STRING_SLOT.fullmatch(text)) is not None:
+            return IRLiteral(strings[int(match.group(1))])
+
+        chosen = None
+        matches = self.index.ranked_matches(
+            text,
+            **({"file": self.file} if self.file is not _NO_FILE_FILTER else {}),
+            scopes=self.scopes,
+        )
+        for match in matches:
+            if match.ambiguous:
+                paths = ", ".join(path or "the program" for path in match.ambiguous)
+                raise DefException(
+                    f"'{self._unmask(text, strings)}' is ambiguous between {paths}; "
+                    f"use a scope to choose one"
+                )
+            node = self._call(match, text, strings)
+            if not self._lost(node):
+                return node
+            if chosen is None:
+                chosen = node
+        if chosen is not None:
+            chosen.lost = True
+            return chosen
+        return IRName(self._unmask(text, strings))
+
+    def _call(self, match: IRMatch, text: str, strings: list[str]) -> IRCall:
+        definition = self._definitions[self._roots[match.definition]]
+        arguments = [match.match.group(name).strip()
+                     for name in sorted(match.match.re.groupindex, key=lambda name: int(name[1:]))]
+        mode = definition["argument_mode"]
+        if mode == "values":
+            values = [self._parse(argument, strings) for argument in arguments]
+        else:
+            values = [self._unmask(argument, strings) for argument in arguments]
+            if mode == "kept":
+                values = [Line(argument, None if self.file is _NO_FILE_FILTER else self.file)
+                          for argument in values]
+        return IRCall(match.definition, match.pattern, values, self._unmask(text, strings))
+
+    def _lost(self, node: IRCall) -> bool:
+        definition = self._definitions[self._roots[node.definition]]
+        values = node.arguments
+        if definition["argument_mode"] != "values":
+            if definition["language"] != "def" or any(isinstance(value, Line) for value in values):
+                return False
+            parsed_values = []
+            for value in values:
+                masked, nested_strings = self._mask_strings(value)
+                masked = self.index.apply_aliases(masked, acting=self.acting)
+                parsed_values.append(self._parse(masked, nested_strings))
+            values = parsed_values
+        for value in values:
+            if isinstance(value, IRCall) and value.lost:
+                return True
+            if isinstance(value, IRName) and value.name not in self.variables:
+                try:
+                    ast.literal_eval(value.name)
+                except (ValueError, SyntaxError):
                     return True
         return False
 

@@ -118,8 +118,11 @@ objects, applies aliases in their recorded order, and can filter file-only
 definitions when given the current file. Its `ranked_matches()` applies fixed
 word precedence, phrase wrapping, and duplicate resolution for supplied scopes.
 It is not a complete replacement parser: expression parsing, evaluation, and
-language-defined behavior still belong to the kernel. Compare those behaviors
-with the Python reference before using IR for code generation.
+language-defined behavior still belong to the kernel. `IRExpressionParser`
+builds language-neutral literal, name, and call nodes and preserves the
+`values`, `written`, and `kept` argument modes. `evaluate_expression()` walks
+those nodes through kernel-provided variable lookup and phrase-call callbacks.
+Compare behavior with the Python reference before using IR for code generation.
 
 The native executable contains the lowered def-lang runtime and compatible
 body implementations. Phrase matching, variable access, hooks, and modifiers
