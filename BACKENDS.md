@@ -93,6 +93,22 @@ body functions compiled by the selected adapters. Thus `language rust` changes
 how a definition body is compiled; it does not select or generate a Rust
 def-lang kernel.
 
+The compiler now writes an initial JSON-compatible IR snapshot into each build
+artifact. It records root definition references, all definition records,
+patterns as regex text, body language and source, flags and visibility modes,
+entry records and replacement links, aliases, file settings, and recorded
+runtime lines. Hook bodies are definition records too. It also contains the
+reference kernel's phrase candidate index: each pattern's required literal
+words, a word-to-pattern inverted index, and patterns that must always be
+considered. Alias rules preserve their application order. The regex matcher
+still decides whether a candidate matches; indexes may only reduce the candidate
+set, never decide a match by themselves.
+
+This is an inspectable schema prototype; the current runner does not execute it,
+and no native kernel backend consumes it yet. The next implementation step is
+to add IR loading and compare its phrase and visibility behavior with the Python
+reference before using it for code generation.
+
 The native executable contains the lowered def-lang runtime and compatible
 body implementations. Phrase matching, variable access, hooks, and modifiers
 run in the compiled runtime. Body-to-kernel callbacks use a small in-process

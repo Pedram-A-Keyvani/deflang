@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 from deflang import kernel as kernels
 from deflang.exception import DefException
 from deflang.execute import Execute
+from deflang.ir import lower_program
 from deflang.values import Variables
 
 FORMAT = 3
@@ -72,6 +73,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
     if modules_dir.exists():
         shutil.rmtree(modules_dir)
     body_artifacts, adapter_versions = execute.compile_body_adapters(modules_dir)
+    ir = lower_program(execute)
 
     artifact = {
         "format": FORMAT,
@@ -83,6 +85,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         "lines": list(execute.compiled_lines),
         "body_artifacts": body_artifacts,
         "adapter_versions": adapter_versions,
+        "ir": ir,
     }
     sources = {str(file): file.stat().st_mtime_ns}
     sources.update({str(path): path.stat().st_mtime_ns for path in execute._file_times})
