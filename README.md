@@ -119,6 +119,7 @@ define its language; use it only with trusted program sources.
 - [STYLE.md](STYLE.md): practical conventions for writing def-lang.
 - [KERNEL.md](KERNEL.md): interpreter model and Python interface.
 - [KERNEL-EXTENSIONS.md](KERNEL-EXTENSIONS.md): extending the interpreter.
+- [BACKENDS.md](BACKENDS.md): design for compiling def-lang programs to different targets.
 
 Library words and examples are documented in their repositories. Start with the
 [core library](https://github.com/Pedram-A-Keyvani/deflang-lib/tree/main/core).

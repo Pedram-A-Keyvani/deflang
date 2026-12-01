@@ -13,6 +13,7 @@ A JSON manifest next to the artifact records the sources it came from, so
 """
 import json
 import pickle
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -22,7 +23,7 @@ from deflang.exception import DefException
 from deflang.execute import Execute
 from deflang.values import Variables
 
-FORMAT = 2
+FORMAT = 3
 SUFFIX = ".defbuild"
 
 
@@ -64,6 +65,14 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         execute._line_number = number
         execute.run(line)
 
+    target = artifact_for(name, output)
+    modules_dir = target.with_name(target.name + ".modules")
+    # This directory is owned by this build artifact; remove old adapter outputs
+    # so an incremental compile cannot accidentally retain stale native objects.
+    if modules_dir.exists():
+        shutil.rmtree(modules_dir)
+    body_artifacts, adapter_versions = execute.compile_body_adapters(modules_dir)
+
     artifact = {
         "format": FORMAT,
         "program": str(file),
@@ -72,11 +81,12 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         "aliases": dict(execute.kernel["aliases"]),
         "files": {str(path): _settings(place) for path, place in execute.kernel["files"].items()},
         "lines": list(execute.compiled_lines),
+        "body_artifacts": body_artifacts,
+        "adapter_versions": adapter_versions,
     }
     sources = {str(file): file.stat().st_mtime_ns}
     sources.update({str(path): path.stat().st_mtime_ns for path in execute._file_times})
 
-    target = artifact_for(name, output)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("wb") as stream:
         pickle.dump(artifact, stream, protocol=pickle.HIGHEST_PROTOCOL)
@@ -86,6 +96,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         "artifact": target.name,
         "definitions": len(execute.definitions),
         "lines": len(execute.compiled_lines),
+        "adapter_versions": adapter_versions,
         "sources": sources,
     }, indent=2, sort_keys=True) + "\n")
     return target
@@ -115,6 +126,18 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
     if data.get("format") != FORMAT:
         raise DefException(f"{artifact} is a build of another def-lang version")
 
+    recorded_versions = data.get("adapter_versions", {})
+    for language, version in recorded_versions.items():
+        adapter = execute.body_adapters.get(language)
+        if adapter is None:
+            raise DefException(f"compiled program needs the {language!r} body adapter")
+        if str(getattr(adapter, "version", "1")) != version:
+            raise DefException(
+                f"compiled program needs {language!r} body adapter version {version}; "
+                f"found {getattr(adapter, 'version', '1')}"
+            )
+
+    execute.clear_prepared_bodies()
     execute.clean()
     execute.compiling = False
     execute.checking = False
@@ -131,6 +154,9 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
         restored.update(place)
         execute.kernel["files"][Path(name)] = restored
     execute._set_definitions(list(data.get("definitions", ())))
+    execute.set_body_artifacts(
+        data.get("body_artifacts", {}), artifact.with_name(artifact.name + ".modules")
+    )
 
     # library-local hooks are modes in a build; restore them with this engine, so
     # `later`'s lines remember the file of the line that calls them. Hook bodies are

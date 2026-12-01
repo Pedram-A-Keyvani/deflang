@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from deflang import kernel as kernels
+from deflang.adapters import BodyAdapter, PythonBodyAdapter
 from deflang.definition import SLOT_REGEX, Definition, Hook
 from deflang.exception import DefException
 from deflang.tree import Parser
@@ -49,6 +50,11 @@ class Execute:
         # that change with what runs (variables, file, ...) are answered by __getitem__
         self.kernel = kernels.built_in()
         self.kernel["aliases"] = ObservedDict(on_change=self._language.changed)
+        # The kernel owns def-lang semantics; body adapters only prepare and run
+        # the code inside a definition. Python is the reference adapter.
+        self.body_adapters: dict[str, BodyAdapter] = {"python": PythonBodyAdapter()}
+        self._prepared_bodies: dict[int, tuple] = {}
+        self._body_artifacts: dict[int, object] = {}
         # lines a def runs (run_lines) have the indent and comment marker of the file the
         # def was written in, whatever the file being read says
         self._call_indent: Optional[int] = None
@@ -112,6 +118,101 @@ class Execute:
         self._display.clear()
         self._variables = Variables(None, self._place(None), self.kernel["shared"])
         self._answer = None
+
+    def register_body_adapter(self, language: str, adapter: BodyAdapter, *, replace: bool = False):
+        """Register a body-language adapter without adding another def-lang kernel."""
+        if not re.fullmatch(r"[\w-]+", language):
+            raise DefException(f"invalid body language name {language!r}")
+        if language in self.body_adapters and not replace:
+            raise DefException(f"body adapter {language!r} is already registered")
+        for definition in self.definitions:
+            if definition.language == language:
+                self.release_body(definition)
+        self.body_adapters[language] = adapter
+
+    def compile_body_adapters(self, output_dir: Path):
+        """Compile body groups for adapters that provide a native compiler.
+
+        An adapter's optional ``compile(engine, definitions, output_dir)`` returns
+        ``{local_definition_index: serializable_artifact_data}``. The build stores
+        these records beside the kernel snapshot and maps them back to definitions
+        when it loads the build.
+        """
+        groups = {}
+        for index, definition in enumerate(self.definitions):
+            if definition.language in self.body_adapters:
+                groups.setdefault(definition.language, []).append((index, definition))
+        artifacts, versions = {}, {}
+        for language, indexed in groups.items():
+            adapter = self.body_adapters[language]
+            versions[language] = str(getattr(adapter, "version", "1"))
+            compile_bodies = getattr(adapter, "compile", None)
+            if compile_bodies is None:
+                continue
+            output_dir.mkdir(parents=True, exist_ok=True)
+            local_artifacts = compile_bodies(
+                self, [definition for _, definition in indexed], output_dir / language)
+            if not isinstance(local_artifacts, dict):
+                raise DefException(f"body adapter {language!r} compile() must return a dictionary")
+            expected = set(range(len(indexed)))
+            if set(local_artifacts) != expected:
+                raise DefException(
+                    f"body adapter {language!r} must compile every definition or fail; "
+                    "partial artifacts would cause an implicit interpreter fallback"
+                )
+            for local_index, artifact in local_artifacts.items():
+                if type(local_index) is not int or not 0 <= local_index < len(indexed):
+                    raise DefException(f"body adapter {language!r} returned invalid definition index {local_index!r}")
+                artifacts[str(indexed[local_index][0])] = artifact
+        return artifacts, versions
+
+    def set_body_artifacts(self, artifacts: dict, module_dir: Optional[Path] = None):
+        """Associate build-time adapter artifacts with restored definitions."""
+        self._body_artifacts.clear()
+        for raw_index, artifact in artifacts.items():
+            try:
+                index = int(raw_index)
+                definition = self.definitions[index]
+            except (TypeError, ValueError, IndexError):
+                raise DefException(f"compiled body refers to unknown definition {raw_index!r}")
+            self._body_artifacts[id(definition)] = (artifact, module_dir)
+
+    def _prepared_body(self, definition: Definition, adapter: BodyAdapter):
+        key = id(definition)
+        source = tuple(definition.body)
+        version = getattr(adapter, "version", "1")
+        cached = self._prepared_bodies.get(key)
+        if cached is not None:
+            old_definition, old_adapter, old_version, old_source, prepared = cached
+            if (old_definition is definition and old_adapter is adapter
+                    and old_version == version and old_source == source):
+                return prepared
+            self.release_body(old_definition)
+        if key in self._body_artifacts:
+            load = getattr(adapter, "load", None)
+            if load is None:
+                raise DefException(
+                    f"body adapter {definition.language!r} cannot load its compiled artifact"
+                )
+            artifact, module_dir = self._body_artifacts[key]
+            prepared = load(self, definition, artifact, module_dir)
+        else:
+            prepared = adapter.prepare(self, definition)
+        self._prepared_bodies[key] = (definition, adapter, version, source, prepared)
+        return prepared
+
+    def release_body(self, definition: Definition):
+        cached = self._prepared_bodies.pop(id(definition), None)
+        if cached is not None:
+            _, adapter, _, _, prepared = cached
+            adapter.release(prepared)
+        self._body_artifacts.pop(id(definition), None)
+
+    def clear_prepared_bodies(self):
+        """Release all adapter resources, for example before loading a new build."""
+        for definition, _, _, _, _ in list(self._prepared_bodies.values()):
+            self.release_body(definition)
+        self._body_artifacts.clear()
 
     # ------------------------------------------------------------ the kernel's tree: self[...]
 
@@ -758,6 +859,8 @@ class Execute:
         the new file has an error, the old defs stay."""
         lines = path.read_text().splitlines()
         old = [d for d in self.definitions if d.file == path]
+        for definition in old:
+            self.release_body(definition)
         where = self.definitions.index(old[0]) if old else len(self.definitions)
         before = list(self.definitions)
         self._set_definitions([d for d in before if d.file != path])
@@ -949,9 +1052,10 @@ class Execute:
             self._answers, self._call_indent, self._scope_base, self._scope_levels = outer
 
     def _body(self, definition: Definition, arguments: list, text: str):
-        """The body itself: Python runs here; another language's body is run by its `does`."""
-        if definition.language == "python":
-            return definition.function()(self, arguments)
+        """Run a prepared language body under the one def-lang kernel."""
+        if adapter := self.body_adapters.get(definition.language):
+            prepared = self._prepared_body(definition, adapter)
+            return adapter.call(self, definition, prepared, arguments)
         entry = self.kernel["language"].get(definition.language)
         if entry is None or entry.does is None or not entry.does.body:
             raise DefException(f"language {definition.language} has no `does`: write the Python that runs it under `does`, one level in")
