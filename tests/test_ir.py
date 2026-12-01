@@ -5,10 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from deflang.definition import Definition
 from deflang.build import compile_program, fresh, ir_artifact_for, manifest_for
+from deflang.definition import Definition, Hook
 from deflang.execute import Execute
 from deflang.exception import DefException
+from deflang.kernel import Entry
 from deflang.ir import (
     IRCall, IRExpressionParser, IRLiteral, IRName, IRPhraseIndex,
     evaluate_expression, load_ir, lower_program, validate_phrase_index,
@@ -174,6 +175,39 @@ class IRPhraseIndexTests(unittest.TestCase):
             manifest = json.loads(manifest_for(artifact).read_text(encoding="utf-8"))
             loaded = load_ir(ir_path, expected_sha256=manifest["ir_sha256"])
             self.assertEqual(len(loaded["program_definitions"]), 1)
+
+    def test_ir_retains_entries_hooks_and_replacements(self):
+        engine = Execute(output=lambda value: None)
+        modifier = Entry("modifier", "internal", fields={"visibility": "file"})
+        hook_body = Definition(source="python audit hook", language="python")
+        modifier.hooks.append(Hook("define", "end", hook_body, "modifier/internal"))
+        replaced = Entry("modifier", "old")
+        modifier.replaced = replaced
+        engine.kernel["modifier"]["internal"] = modifier
+
+        statement = Entry("statement", "report", reading=True)
+        statement.does = Definition(source="python report handler", language="python")
+        statement.words = Definition(source="python report words", language="python")
+        engine.kernel["statement"]["report"] = statement
+
+        ir = lower_program(engine)
+        modifier_index = ir["entries"]["modifier"]["internal"]
+        modifier_record = ir["entry_records"][modifier_index]
+        self.assertEqual(modifier_record["fields"], {"visibility": "file"})
+        self.assertEqual(ir["entry_records"][modifier_record["replaced"]]["name"], "old")
+        hook_definition = ir["definition_records"][modifier_record["hooks"][0]["definition"]]
+        self.assertEqual(hook_definition["source"], "python audit hook")
+
+        statement_record = ir["entry_records"][ir["entries"]["statement"]["report"]]
+        self.assertTrue(statement_record["reading"])
+        self.assertEqual(
+            ir["definition_records"][statement_record["does"]]["source"],
+            "python report handler",
+        )
+        self.assertEqual(
+            ir["definition_records"][statement_record["words"]]["source"],
+            "python report words",
+        )
 
 
 if __name__ == "__main__":
