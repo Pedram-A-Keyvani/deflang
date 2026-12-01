@@ -103,6 +103,8 @@ words, a word-to-pattern inverted index, and patterns that must always be
 considered. Alias rules preserve their application order. The regex matcher
 still decides whether a candidate matches; indexes may only reduce the candidate
 set, never decide a match by themselves.
+IR generation validates that every pattern appears in the postings implied by its
+required words, so a stale or incomplete index is rejected before it can be used.
 
 This is an inspectable schema prototype; the current runner does not execute it,
 and no native kernel backend consumes it yet. The next implementation step is

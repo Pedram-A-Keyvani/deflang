@@ -6,11 +6,14 @@ regular-expression objects so a future kernel backend can consume it directly.
 from pathlib import Path
 import math
 import json
+import re
 
 from deflang.exception import DefException
+from deflang.language import _literal_words
 from deflang.values import Code, Line
 
 IR_VERSION = 1
+PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
 
 
 def _path(value):
@@ -171,13 +174,80 @@ def lower_program(execute) -> dict:
         "phrase_patterns": phrase_patterns,
         "phrase_word_index": phrase_word_index,
         "phrase_unindexed_patterns": list(language._unindexed),
-        "phrase_index_rule": "required-words-as-case-sensitive-substrings",
+        "phrase_index_rule": PHRASE_INDEX_RULE,
         "files": files,
         "lines": lines,
         "regex_dialect": "python-re-compatible",
     }
+    validate_phrase_index(ir)
     try:
         json.dumps(ir, allow_nan=False)
     except (TypeError, ValueError) as error:
         raise DefException(f"resolved program cannot be represented in def-lang IR: {error}") from None
     return ir
+
+
+def validate_phrase_index(ir: dict) -> None:
+    """Reject a missing, stale, or unsafe phrase index in an IR snapshot.
+
+    Rebuilding the expected postings from each pattern's required words proves
+    the index cannot omit a pattern that the reference kernel would consider.
+    """
+    if not isinstance(ir, dict) or ir.get("ir_version") != IR_VERSION:
+        raise DefException("unsupported def-lang IR version")
+    if ir.get("phrase_index_rule") != PHRASE_INDEX_RULE:
+        raise DefException("unsupported def-lang phrase index rule")
+    definitions = ir.get("definition_records")
+    roots = ir.get("program_definitions")
+    patterns = ir.get("phrase_patterns")
+    if not isinstance(definitions, list) or not isinstance(roots, list) or not isinstance(patterns, list):
+        raise DefException("def-lang IR is missing its definition or phrase records")
+
+    expected_patterns = []
+    for definition_index in roots:
+        if type(definition_index) is not int or not 0 <= definition_index < len(definitions):
+            raise DefException("def-lang IR refers to an unknown program definition")
+        definition = definitions[definition_index]
+        if not isinstance(definition, dict) or not isinstance(definition.get("patterns"), list):
+            raise DefException("def-lang IR has an invalid definition record")
+        for pattern_index, _ in enumerate(definition["patterns"]):
+            expected_patterns.append((definition_index, pattern_index))
+
+    if len(patterns) != len(expected_patterns):
+        raise DefException("def-lang IR phrase index does not cover every definition pattern")
+    expected_postings = {}
+    expected_unindexed = []
+    for pattern_id, (record, expected) in enumerate(zip(patterns, expected_patterns)):
+        if (not isinstance(record, dict) or type(record.get("id")) is not int
+                or record["id"] != pattern_id):
+            raise DefException("def-lang IR phrase pattern ids are invalid")
+        if (type(record.get("definition")) is not int or type(record.get("pattern")) is not int
+                or (record["definition"], record["pattern"]) != expected):
+            raise DefException("def-lang IR phrase pattern points to the wrong definition")
+        required = record.get("required_words")
+        if (not isinstance(required, list) or any(type(word) is not str for word in required)
+                or required != sorted(set(required))):
+            raise DefException("def-lang IR phrase pattern has invalid required words")
+        definition_index, pattern_index = expected
+        definition = definitions[definition_index]
+        pattern_text = definition["patterns"][pattern_index]
+        flags = definition.get("flags", {})
+        if type(pattern_text) is not str or not isinstance(flags, dict):
+            raise DefException("def-lang IR has invalid pattern or flag data")
+        try:
+            expected_required = (set() if "regex" in flags
+                                 else _literal_words(re.compile(pattern_text)))
+        except re.error:
+            raise DefException("def-lang IR contains an invalid phrase pattern") from None
+        if required != sorted(expected_required):
+            raise DefException("def-lang IR phrase index does not match its pattern")
+        if not required:
+            expected_unindexed.append(pattern_id)
+        for word in required:
+            expected_postings.setdefault(word, []).append(pattern_id)
+
+    postings = ir.get("phrase_word_index")
+    if not isinstance(postings, dict) or postings != expected_postings:
+        raise DefException("def-lang IR phrase word index is incomplete or inconsistent")
+    if ir.get("phrase_unindexed_patterns") != expected_unindexed:
+        raise DefException("def-lang IR unindexed phrase patterns are inconsistent")
