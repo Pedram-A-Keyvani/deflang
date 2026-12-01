@@ -372,7 +372,7 @@ class IRPhraseIndex:
     """
 
     def __init__(self, ir: dict):
-        validate_phrase_index(ir)
+        validate_ir(ir)
         self._patterns = ir["phrase_patterns"]
         self._word_index = ir["phrase_word_index"]
         self._unindexed = ir["phrase_unindexed_patterns"]
@@ -386,6 +386,20 @@ class IRPhraseIndex:
                    self._definition_records[record_index]["patterns"]]
             for slot, record_index in enumerate(self._root_definitions)
         }
+        self._aliases = tuple(
+            (re.compile(rule["pattern"]), rule["expansion"])
+            for rule in ir["alias_rules"]
+        )
+
+    def apply_aliases(self, text: str, *, acting: bool = False) -> str:
+        """Apply normalized alias rules in their stored priority order."""
+        if type(text) is not str:
+            raise DefException("IR alias expansion expects text")
+        if acting:
+            return text
+        for pattern, expansion in self._aliases:
+            text = pattern.sub(lambda _: expansion, text)
+        return text
 
     def candidate_patterns(self, text: str) -> dict[int, list[int]]:
         """Return only patterns that could match, grouped in source order.
