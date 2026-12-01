@@ -38,19 +38,28 @@ def-lang parser, phrase matcher, or kernel.
 
 ## Shared body contract
 
-The language-facing host context is the boundary between a body and the one
-def-lang kernel. It provides the operations bodies may need, such as reading
-arguments, accessing the current file's variables, calling another def-lang
-phrase, setting the answer, reporting an error, and inspecting the active hook
-or scope. Existing Python bodies receive the Python kernel object as `self`; the
-new contract should specify the equivalent operations independently of Python.
+`BodyHost` is the initial language-neutral host surface for non-Python adapters.
+It exposes bound arguments, current file and program, answer get/set, variable
+get/set, running one phrase or a sequence of lines, output, and the active hook
+cycle and its owner-scoped state. Those calls enter the same active kernel
+context, so modifiers, phrase resolution, hooks, and scopes still apply. Python
+bodies keep receiving the existing kernel as `self` for compatibility.
 
-Values need explicit cross-language representations: none, booleans, numbers,
-text, bytes, lists, tables, and def-lang code or lines where supported. Define
-ownership, conversion failures, error propagation, and callbacks into def-lang
-once. Keep those rules the same for every adapter. Adapters may expose only the
-operations and value types they can support; the compiler should report that
-limit at definition or build time.
+The portable value set is `none`, booleans, integers, finite numbers, text,
+bytes, lists, and text-keyed tables. Def-lang `Code` and delayed `Line` values
+retain distinct tags; a line also carries its source file. Other Python objects,
+non-text table keys, and non-finite numbers fail at the boundary with a def-lang
+error. Adapters must translate the same tags and failures at their foreign
+language boundary. Errors raised by host operations return through the body call
+as def-lang errors.
+
+This Python-kernel host surface is a first contract, not yet a stable C ABI. A
+native adapter can initially use a thin in-process bridge around these
+operations. Before shipping standalone native applications, freeze a versioned
+C-compatible value layout and callback table, define string/byte ownership and
+error buffers, and measure callback cost. Batch argument and variable
+transfers; keep loops and data-heavy work inside the body. This avoids paying a
+foreign call for every item while preserving callbacks for phrases and hooks.
 
 Each adapter must expose both its usual runtime path and, where possible, a path
 that emits native code. For example, Rust and Go can produce native objects;
@@ -102,8 +111,9 @@ compilable subset.
 ### Current implementation status
 
 The runtime now has an internal body-adapter lifecycle. Python definitions run
-through the reference adapter and are prepared once per definition. An adapter
-may optionally implement `compile(engine, definitions, output_dir)` and
+through the reference adapter and are prepared once per definition. Non-Python
+adapters receive `BodyHost` at each call. An adapter may optionally implement
+`compile(engine, definitions, output_dir)` and
 `load(engine, definition, artifact, module_dir)`; the current build format stores
 its serializable artifact records and adapter versions alongside generated
 files in `NAME.defbuild.modules/`. A compiler must account for every definition

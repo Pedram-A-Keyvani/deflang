@@ -16,8 +16,8 @@ class BodyAdapter(Protocol):
         """Compile or otherwise prepare a definition's body."""
         ...
 
-    def call(self, engine, definition, prepared: Any, arguments: list):
-        """Run a prepared body and return a def-lang value."""
+    def call(self, host, prepared: Any, arguments: list):
+        """Run a prepared body through the language-neutral host contract."""
         ...
 
     def release(self, prepared: Any) -> None:
@@ -41,8 +41,9 @@ class PythonBodyAdapter:
     def prepare(self, engine, definition):
         return definition.function()
 
-    def call(self, engine, definition, prepared, arguments: list):
-        return prepared(engine, arguments)
+    def call(self, host, prepared, arguments: list):
+        # Python keeps its established kernel API; foreign adapters use BodyHost.
+        return prepared(host._engine, arguments)
 
     def release(self, prepared) -> None:
         pass

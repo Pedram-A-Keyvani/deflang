@@ -17,6 +17,7 @@ from typing import Callable, List, Optional
 
 from deflang import kernel as kernels
 from deflang.adapters import BodyAdapter, PythonBodyAdapter
+from deflang.body_host import BodyHost, to_host_value
 from deflang.definition import SLOT_REGEX, Definition, Hook
 from deflang.exception import DefException
 from deflang.tree import Parser
@@ -1055,7 +1056,10 @@ class Execute:
         """Run a prepared language body under the one def-lang kernel."""
         if adapter := self.body_adapters.get(definition.language):
             prepared = self._prepared_body(definition, adapter)
-            return adapter.call(self, definition, prepared, arguments)
+            if definition.language == "python" and isinstance(adapter, PythonBodyAdapter):
+                return adapter.call(BodyHost(self, definition, arguments), prepared, arguments)
+            result = adapter.call(BodyHost(self, definition, arguments), prepared, arguments)
+            return to_host_value(result)
         entry = self.kernel["language"].get(definition.language)
         if entry is None or entry.does is None or not entry.does.body:
             raise DefException(f"language {definition.language} has no `does`: write the Python that runs it under `does`, one level in")
