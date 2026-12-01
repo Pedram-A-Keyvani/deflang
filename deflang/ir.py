@@ -3,11 +3,11 @@
 The IR contains only data. It deliberately excludes Python closures and compiled
 regular-expression objects so a future kernel backend can consume it directly.
 """
-from pathlib import Path
 import hashlib
-import math
 import json
+import math
 import re
+from pathlib import Path
 
 from deflang.exception import DefException
 from deflang.language import _literal_words
@@ -263,6 +263,8 @@ def validate_phrase_index(ir: dict) -> None:
 def validate_ir(ir: dict) -> None:
     """Validate references and derived data before a backend consumes the IR."""
     validate_phrase_index(ir)
+    if ir.get("regex_dialect") != "python-re-compatible":
+        raise DefException("unsupported def-lang IR regex dialect")
     definitions = ir["definition_records"]
     for definition in definitions:
         if not isinstance(definition, dict):
@@ -295,6 +297,8 @@ def validate_ir(ir: dict) -> None:
     for entry in entry_records:
         if not isinstance(entry, dict):
             raise DefException("def-lang IR has an invalid entry record")
+        if type(entry.get("kind")) is not str or type(entry.get("name")) is not str:
+            raise DefException("def-lang IR entry has an invalid kind or name")
         for key in ("does", "words"):
             index = entry.get(key)
             if index is not None and (type(index) is not int or not 0 <= index < len(definitions)):
@@ -324,7 +328,9 @@ def validate_ir(ir: dict) -> None:
     lines = ir.get("lines")
     if not isinstance(lines, list) or any(
             not isinstance(line, dict) or type(line.get("kind")) is not str
-            or type(line.get("text")) is not str for line in lines):
+            or type(line.get("text")) is not str or type(line.get("line")) is not int
+            or (line.get("file") is not None and type(line["file"]) is not str)
+            for line in lines):
         raise DefException("def-lang IR has invalid runtime lines")
 
 
@@ -349,5 +355,65 @@ def load_ir(path: Path, *, expected_sha256: str | None = None) -> dict:
         ir = json.loads(raw)
     except (UnicodeDecodeError, ValueError) as error:
         raise DefException(f"cannot parse def-lang IR {path}: {error}") from None
-    validate_ir(ir)
+    try:
+        validate_ir(ir)
+    except DefException:
+        raise
+    except (IndexError, KeyError, TypeError) as error:
+        raise DefException(f"invalid def-lang IR {path}: {error}") from None
     return ir
+
+
+class IRPhraseIndex:
+    """Query the serialized phrase postings without Python Definition objects.
+
+    Returned definition indexes address ``program_definitions``; returned
+    pattern indexes address that definition record's ``patterns`` list.
+    """
+
+    def __init__(self, ir: dict):
+        validate_phrase_index(ir)
+        self._patterns = ir["phrase_patterns"]
+        self._word_index = ir["phrase_word_index"]
+        self._unindexed = ir["phrase_unindexed_patterns"]
+        self._definition_records = ir["definition_records"]
+        self._root_definitions = ir["program_definitions"]
+        self._definition_slots = {
+            record_index: slot for slot, record_index in enumerate(self._root_definitions)
+        }
+        self._compiled_patterns = {
+            slot: [re.compile(pattern) for pattern in
+                   self._definition_records[record_index]["patterns"]]
+            for slot, record_index in enumerate(self._root_definitions)
+        }
+
+    def candidate_patterns(self, text: str) -> dict[int, list[int]]:
+        """Return only patterns that could match, grouped in source order.
+
+        Fixed words use case-sensitive substring checks, matching the Python
+        kernel's conservative index. The regex still decides whether a match
+        exists; this method only filters possible candidates.
+        """
+        if type(text) is not str:
+            raise DefException("IR phrase lookup expects text")
+        ids = set(self._unindexed)
+        for word, pattern_ids in self._word_index.items():
+            if word in text:
+                ids.update(pattern_ids)
+        found = {}
+        for pattern_id in sorted(ids):
+            pattern = self._patterns[pattern_id]
+            if all(word in text for word in pattern["required_words"]):
+                slot = self._definition_slots[pattern["definition"]]
+                found.setdefault(slot, []).append(pattern["pattern"])
+        return found
+
+    def matching_patterns(self, text: str) -> list[tuple[int, int, re.Match]]:
+        """Run the stored regexes for the candidates; preserve definition order."""
+        matches = []
+        for definition_slot, pattern_indexes in self.candidate_patterns(text).items():
+            for pattern_index in pattern_indexes:
+                match = self._compiled_patterns[definition_slot][pattern_index].fullmatch(text)
+                if match is not None:
+                    matches.append((definition_slot, pattern_index, match))
+        return matches

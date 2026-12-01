@@ -112,8 +112,12 @@ and no native kernel backend consumes it yet. The build manifest hashes the
 JSON file, while freshness checks only require the sidecar to exist; the Python
 runner does not read a potentially large IR snapshot on each run. An IR consumer
 can pass the manifest digest to `load_ir()` for integrity checking and schema
-validation. Next, compare its phrase and visibility behavior with the Python
-reference before using it for code generation.
+validation. `IRPhraseIndex` provides the same candidate filtering and regex
+matching over the loaded records without reconstructing Python `Definition`
+objects. It is an indexing primitive, not a complete replacement parser: phrase
+ranking, scope resolution, expression parsing, and evaluation still belong to the
+kernel. Compare those behaviors with the Python reference before using IR for
+code generation.
 
 The native executable contains the lowered def-lang runtime and compatible
 body implementations. Phrase matching, variable access, hooks, and modifiers
@@ -210,9 +214,10 @@ developers should put meaningful work in each body.
    semantics; this becomes the reference adapter.
 3. Add one native body adapter, starting with Rust, and measure body calls and
    callbacks while the existing kernel remains the host.
-4. Introduce an explicit, serializable def-lang IR and check its behavior
-   against the Python kernel for phrases, modifiers, statements, hooks, scopes,
-   errors, and dynamic definitions.
+4. Complete the serializable def-lang IR and check its behavior against the
+   Python kernel for phrase ranking, modifiers, statements, hooks, scopes,
+   errors, and dynamic definitions. The current snapshot and phrase index are
+   the first slice of this work.
 5. Lower that same IR into one native def-lang runtime. This is the step that
    removes Python from a fully native executable; it is shared by all body
    languages.
