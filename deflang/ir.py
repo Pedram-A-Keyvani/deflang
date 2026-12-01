@@ -4,6 +4,7 @@ The IR contains only data. It deliberately excludes Python closures and compiled
 regular-expression objects so a future kernel backend can consume it directly.
 """
 from pathlib import Path
+import hashlib
 import math
 import json
 import re
@@ -14,6 +15,7 @@ from deflang.values import Code, Line
 
 IR_VERSION = 1
 PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
+ENTRY_KINDS = ("language", "flag", "modifier", "statement")
 
 
 def _path(value):
@@ -115,7 +117,7 @@ def lower_program(execute) -> dict:
     """Lower definitions, entries, aliases, file settings, and runtime lines to IR v1."""
     lower = _Lower()
     definitions = [lower.definition(definition) for definition in execute.definitions]
-    entries = {kind: {} for kind in ("language", "flag", "modifier", "statement")}
+    entries = {kind: {} for kind in ENTRY_KINDS}
     for kind, values in execute.kernel.items():
         if kind not in entries:
             continue
@@ -131,6 +133,9 @@ def lower_program(execute) -> dict:
             "id": pattern_id,
             "definition": language._owner[pattern_id],
             "pattern": language._pattern[pattern_id],
+            "regex": language._definitions[language._owner[pattern_id]].patterns[
+                language._pattern[pattern_id]
+            ].pattern,
             "required_words": sorted(language._required[pattern_id]),
         }
         for pattern_id in range(len(language._required))
@@ -179,7 +184,7 @@ def lower_program(execute) -> dict:
         "lines": lines,
         "regex_dialect": "python-re-compatible",
     }
-    validate_phrase_index(ir)
+    validate_ir(ir)
     try:
         json.dumps(ir, allow_nan=False)
     except (TypeError, ValueError) as error:
@@ -234,6 +239,8 @@ def validate_phrase_index(ir: dict) -> None:
         flags = definition.get("flags", {})
         if type(pattern_text) is not str or not isinstance(flags, dict):
             raise DefException("def-lang IR has invalid pattern or flag data")
+        if record.get("regex") != pattern_text:
+            raise DefException("def-lang IR phrase regex does not match its definition")
         try:
             expected_required = (set() if "regex" in flags
                                  else _literal_words(re.compile(pattern_text)))
@@ -251,3 +258,96 @@ def validate_phrase_index(ir: dict) -> None:
         raise DefException("def-lang IR phrase word index is incomplete or inconsistent")
     if ir.get("phrase_unindexed_patterns") != expected_unindexed:
         raise DefException("def-lang IR unindexed phrase patterns are inconsistent")
+
+
+def validate_ir(ir: dict) -> None:
+    """Validate references and derived data before a backend consumes the IR."""
+    validate_phrase_index(ir)
+    definitions = ir["definition_records"]
+    for definition in definitions:
+        if not isinstance(definition, dict):
+            raise DefException("def-lang IR has an invalid definition record")
+        for key in ("source", "language"):
+            if definition.get(key) is not None and type(definition[key]) is not str:
+                raise DefException(f"def-lang IR definition has invalid {key}")
+        if not isinstance(definition.get("body"), list) or not all(
+                type(line) is str for line in definition["body"]):
+            raise DefException("def-lang IR definition has invalid body lines")
+        for hook in definition.get("hooks", ()):
+            _validate_hook(hook, len(definitions))
+
+    entry_records = ir.get("entry_records")
+    entries = ir.get("entries")
+    if not isinstance(entry_records, list) or not isinstance(entries, dict):
+        raise DefException("def-lang IR is missing its entry records")
+    if set(entries) != set(ENTRY_KINDS):
+        raise DefException("def-lang IR has unknown or missing entry kinds")
+    for kind, named_entries in entries.items():
+        if not isinstance(named_entries, dict):
+            raise DefException("def-lang IR has an invalid entry map")
+        for name, entry_index in named_entries.items():
+            if type(entry_index) is not int or not 0 <= entry_index < len(entry_records):
+                raise DefException("def-lang IR entry map refers to an unknown entry")
+            record = entry_records[entry_index]
+            if not isinstance(record, dict) or (record.get("kind"), record.get("name")) != (kind, name):
+                raise DefException("def-lang IR entry map points to the wrong entry")
+
+    for entry in entry_records:
+        if not isinstance(entry, dict):
+            raise DefException("def-lang IR has an invalid entry record")
+        for key in ("does", "words"):
+            index = entry.get(key)
+            if index is not None and (type(index) is not int or not 0 <= index < len(definitions)):
+                raise DefException("def-lang IR entry refers to an unknown definition")
+        replaced = entry.get("replaced")
+        if replaced is not None and (type(replaced) is not int or not 0 <= replaced < len(entry_records)):
+            raise DefException("def-lang IR entry refers to an unknown replacement")
+        for hook in entry.get("hooks", ()):
+            _validate_hook(hook, len(definitions))
+
+    aliases = ir.get("aliases")
+    rules = ir.get("alias_rules")
+    if not isinstance(aliases, dict) or not isinstance(rules, list):
+        raise DefException("def-lang IR has invalid alias data")
+    expected_rules = []
+    for phrase, words in aliases.items():
+        normalized = " ".join(str(phrase).split())
+        pattern = r"(?<!\S)" + r"\s+".join(map(re.escape, normalized.split())) + r"(?!\S)"
+        expected_rules.append({
+            "length": len(normalized), "pattern": pattern,
+            "expansion": str(words).strip(),
+        })
+    expected_rules.sort(key=lambda rule: -rule["length"])
+    if rules != expected_rules:
+        raise DefException("def-lang IR alias rules are missing or out of order")
+
+    lines = ir.get("lines")
+    if not isinstance(lines, list) or any(
+            not isinstance(line, dict) or type(line.get("kind")) is not str
+            or type(line.get("text")) is not str for line in lines):
+        raise DefException("def-lang IR has invalid runtime lines")
+
+
+def _validate_hook(hook, definition_count: int) -> None:
+    if not isinstance(hook, dict) or type(hook.get("definition")) is not int:
+        raise DefException("def-lang IR has an invalid hook")
+    if not 0 <= hook["definition"] < definition_count:
+        raise DefException("def-lang IR hook refers to an unknown definition")
+    if type(hook.get("cycle")) is not str or type(hook.get("phase")) is not str:
+        raise DefException("def-lang IR hook has an invalid cycle or phase")
+
+
+def load_ir(path: Path, *, expected_sha256: str | None = None) -> dict:
+    """Load and validate an IR JSON file independently of Python build objects."""
+    try:
+        raw = Path(path).read_bytes()
+    except (OSError, TypeError, ValueError) as error:
+        raise DefException(f"cannot read def-lang IR {path}: {error}") from None
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise DefException(f"def-lang IR digest does not match the build manifest: {path}")
+    try:
+        ir = json.loads(raw)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise DefException(f"cannot parse def-lang IR {path}: {error}") from None
+    validate_ir(ir)
+    return ir

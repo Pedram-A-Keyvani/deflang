@@ -11,6 +11,7 @@ evaluator (see KERNEL.md).
 A JSON manifest next to the artifact records the sources it came from, so
 `run` can tell whether a build is still fresh.
 """
+import hashlib
 import json
 import pickle
 import shutil
@@ -49,6 +50,11 @@ def manifest_for(artifact: Path) -> Path:
     return artifact.with_name(artifact.name + ".json")
 
 
+def ir_artifact_for(artifact: Path) -> Path:
+    """The language-neutral JSON build artifact beside the Python build snapshot."""
+    return artifact.with_name(artifact.name + ".ir.json")
+
+
 def _settings(place: dict) -> dict:
     """What a compiled build keeps of a file: how it is read, not its values."""
     return {key: place[key] for key in ("comment", "argument", "indent", "names") if key in place}
@@ -85,18 +91,23 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         "lines": list(execute.compiled_lines),
         "body_artifacts": body_artifacts,
         "adapter_versions": adapter_versions,
-        "ir": ir,
     }
     sources = {str(file): file.stat().st_mtime_ns}
     sources.update({str(path): path.stat().st_mtime_ns for path in execute._file_times})
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    ir_target = ir_artifact_for(target)
+    ir_text = json.dumps(ir, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ir_target.write_text(ir_text)
+    ir_hash = hashlib.sha256(ir_text.encode("utf-8")).hexdigest()
     with target.open("wb") as stream:
         pickle.dump(artifact, stream, protocol=pickle.HIGHEST_PROTOCOL)
     manifest_for(target).write_text(json.dumps({
         "format": FORMAT,
         "program": str(file),
         "artifact": target.name,
+        "ir_artifact": ir_target.name,
+        "ir_sha256": ir_hash,
         "definitions": len(execute.definitions),
         "lines": len(execute.compiled_lines),
         "adapter_versions": adapter_versions,
@@ -112,11 +123,17 @@ def fresh(artifact: Path) -> bool:
         return False
     try:
         data = json.loads(manifest.read_text())
+        ir_name = data.get("ir_artifact")
+        if not ir_name or Path(ir_name).name != ir_name:
+            return False
+        ir_path = artifact.with_name(ir_name)
+        if not ir_path.is_file():
+            return False
         return (data.get("format") == FORMAT and
                 data.get("artifact") == artifact.name and
                 all(Path(path).is_file() and Path(path).stat().st_mtime_ns == time
                     for path, time in data.get("sources", {}).items()))
-    except (OSError, ValueError):
+    except (DefException, OSError, TypeError, ValueError):
         return False
 
 
@@ -128,7 +145,6 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
         data = pickle.load(stream)
     if data.get("format") != FORMAT:
         raise DefException(f"{artifact} is a build of another def-lang version")
-
     recorded_versions = data.get("adapter_versions", {})
     for language, version in recorded_versions.items():
         adapter = execute.body_adapters.get(language)
