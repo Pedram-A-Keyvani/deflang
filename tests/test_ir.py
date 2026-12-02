@@ -144,6 +144,21 @@ class IRPhraseIndexTests(unittest.TestCase):
             [(match.definition, match.pattern) for match in matches],
         )
 
+    def test_sentence_phrase_wraps_the_expression_after_it(self):
+        engine = Execute(output=lambda value: None)
+        inner = Definition(source="python A0 greater than A1", language="python")
+        inner.add_patterns("A0 greater than A1", "A")
+        outer = Definition(source="python all of A0 are A1", language="python")
+        outer.add_patterns("all of A0 are A1", "A")
+        outer.argument_mode = "written"
+        outer.read_argument = lambda text, read: text
+        engine.definitions.extend((inner, outer))
+        text = "all of x are 2 greater than 1"
+        ir_matches = IRPhraseIndex(lower_program(engine)).ranked_matches(text)
+        reference = engine._parser._ranked(text)
+        self.assertEqual([match.definition for match in ir_matches], [1])
+        self.assertEqual([engine.definitions.index(match.definition) for match in reference], [1])
+
     def test_rejects_incomplete_phrase_postings(self):
         ir = self.make_ir()
         broken = copy.deepcopy(ir)
