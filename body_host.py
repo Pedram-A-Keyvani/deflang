@@ -11,6 +11,11 @@ from pathlib import Path
 from deflang.exception import DefException
 from deflang.values import Code, Line
 
+# The version of the host interface: BodyHost's members and the values that cross
+# it. Raise it with any change an existing adapter could notice; each library
+# adapter declares the one it is written for (ADAPTERS.md lists the interface).
+HOST_VERSION = 1
+
 
 @dataclass(frozen=True)
 class HostCode:
@@ -56,7 +61,7 @@ def from_host_value(value):
         return Code(value.text)
     if isinstance(value, HostLine):
         return Line(value.text, Path(value.file) if value.file is not None else None)
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [from_host_value(item) for item in value]
     if isinstance(value, Mapping):
         if not all(type(key) is str for key in value):

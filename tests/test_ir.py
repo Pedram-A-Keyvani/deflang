@@ -1,13 +1,18 @@
 import copy
 import hashlib
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from deflang.__main__ import run_command
+from deflang.adapters import load_body_adapter
+from deflang.body_host import HOST_VERSION, BodyHost, HostCode, HostLine
 from deflang.build import compile_program, fresh, ir_artifact_for, load, manifest_for, mode_summary, run_lines
 from deflang.definition import Definition, Hook
 from deflang.exception import DefException
@@ -225,6 +230,7 @@ class IRPhraseIndexTests(unittest.TestCase):
                 "from .helper import body_text\n"
                 "class ToyAdapter:\n"
                 "    version = 'test-1'\n"
+                "    host_version = 1\n"
                 "    def prepare(self, engine, definition):\n"
                 "        return body_text(definition)\n"
                 "    def call(self, host, prepared, arguments):\n"
@@ -274,6 +280,7 @@ class IRPhraseIndexTests(unittest.TestCase):
             (library / "adapter.py").write_text(
                 "class Adapter:\n"
                 "    version = '1'\n"
+                "    host_version = 1\n"
                 "    def prepare(self, engine, definition):\n"
                 "        return None\n"
                 "    def call(self, host, prepared, arguments):\n"
@@ -331,6 +338,83 @@ class IRPhraseIndexTests(unittest.TestCase):
                 self.assertFalse(fresh(artifact))
                 with self.assertRaisesRegex(DefException, "not other-cpu"):
                     load(artifact, Execute(output=lambda value: None))
+
+    def test_host_interface_matches_its_version(self):
+        # a failure here means the interface changed: raise HOST_VERSION and update ADAPTERS.md
+        self.assertEqual(HOST_VERSION, 1)
+        self.assertEqual({name for name in dir(BodyHost) if not name.startswith("_")}, {
+            "answer", "argument", "cycle", "file", "get_cycle_state", "get_variable", "language",
+            "program", "run", "run_lines", "say", "set_cycle_state", "set_variable", "source",
+        })
+
+    def test_adapter_arguments_and_results_are_portable(self):
+        received = []
+
+        class Echo:
+            version = "1"
+
+            def prepare(self, engine, definition):
+                return None
+
+            def call(self, host, prepared, arguments):
+                received.append((arguments, [host.argument(index) for index in range(len(arguments))]))
+                return arguments
+
+            def release(self, prepared):
+                pass
+
+        engine = Execute(output=lambda value: None)
+        engine.register_body_adapter("echo", Echo())
+        body = Definition(source="echo all", language="echo")
+        body.add_line("x", "A")
+        given = [Code("a + 1"), Line("say 1", Path("main.def")), (1, [Code("b")]), {"key": 2}]
+
+        result = engine.call(body, given, "echo all")
+
+        expected = [HostCode("a + 1"), HostLine("say 1", "main.def"), [1, [HostCode("b")]], {"key": 2}]
+        self.assertEqual(received, [(expected, expected)])
+        self.assertIs(type(result[0]), Code)
+        self.assertIs(type(result[1]), Line)
+        self.assertEqual(result[1].file, Path("main.def"))
+        self.assertIs(type(result[2][1][0]), Code)
+        with self.assertRaisesRegex(DefException, "cannot cross"):
+            engine.call(body, [object()], "echo all")
+        self.assertEqual(len(received), 1, "refused before the adapter is called")
+
+    def test_adapter_for_another_host_interface_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = self.make_toy_program(Path(folder).resolve())
+            adapter = Path(folder).resolve() / "libraries" / "slow" / "adapter.py"
+            text = adapter.read_text(encoding="utf-8")
+            for number, (declared, message) in enumerate((
+                    ("", "must declare host_version"),
+                    ("    host_version = 2\n", "written for host interface 2"))):
+                changed = adapter.with_name(f"adapter{number}.py")
+                changed.write_text(text.replace("    host_version = 1\n", declared), encoding="utf-8")
+                with self.assertRaisesRegex(DefException, message):
+                    load_body_adapter("slow", f"{changed.name}:Adapter", changed.parent)
+            artifact = compile_program(str(program))
+            with patch("deflang.build.HOST_VERSION", 2):
+                self.assertFalse(fresh(artifact))
+                with self.assertRaisesRegex(DefException, "compiled for host interface 1"):
+                    load(artifact, Execute(output=lambda value: None))
+
+    def test_run_says_when_it_ignores_a_stale_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder).resolve() / "main.def"
+            program.write_text("python hello\n    return 1\nhello\n", encoding="utf-8")
+
+            def notices():
+                errors = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                    run_command([str(program)])
+                return errors.getvalue()
+
+            self.assertEqual(notices(), "", "no build, nothing to say")
+            compile_program(str(program))
+            self.assertEqual(notices(), "")
+            os.utime(program, ns=(1, 1))
+            self.assertIn("is stale: running the sources", notices())
 
     def test_ir_retains_entries_hooks_and_replacements(self):
         engine = Execute(output=lambda value: None)

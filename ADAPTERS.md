@@ -53,11 +53,13 @@ dependencies and install trusted sources.
 
 ## Implement the runtime contract
 
-The adapter class declares a version and implements three methods:
+The adapter class declares its own version and the host interface version it is
+written for, and implements three methods:
 
 ```python
 class CSharpAdapter:
     version = "1"
+    host_version = 1
 
     def prepare(self, engine, definition):
         # Compile or prepare this definition's body once.
@@ -87,6 +89,31 @@ The adapter returns one Deflang value or raises a Deflang error. The kernel
 validates the result before it enters program state. Implementations should keep
 loops and data-heavy work inside the foreign body and batch host interactions to
 limit boundary overhead.
+
+## The host interface, version 1
+
+| `BodyHost` member | What it does |
+|---|---|
+| `argument(index)` | The bound argument `index`. |
+| `answer` | The current answer; can be set. |
+| `get_variable(name)`, `set_variable(name, value)` | Read and write a variable. |
+| `run(phrase)` | Run one phrase in the current scope; gives its answer. |
+| `run_lines(lines)` | Run lines in the current call context. |
+| `say(value)` | Send output. |
+| `file`, `program` | The current file and program, as text. |
+| `language`, `source` | The running definition's language and phrase. |
+| `cycle` | The active hook cycle as a table, or `None`. |
+| `get_cycle_state(name)`, `set_cycle_state(name, value)` | State of the active hook's owner. |
+
+The `arguments` of `call` and `argument(index)` give the same portable values,
+with `Code` and `Line` as `HostCode` and `HostLine`. A value that cannot cross is
+refused before the adapter is called. What `call` returns is converted back, so an
+adapter may return the `HostCode` or `HostLine` it was given.
+
+A change an existing adapter could notice raises the version. The kernel refuses
+an adapter written for another version, and a build made with another version is
+stale. The C layout a native adapter uses between itself and its compiled code is
+the adapter's own and is not part of this interface.
 
 ## Add ahead-of-time compilation
 
@@ -120,6 +147,7 @@ def environment(self):
 ## When a build is stale
 
 A build is stale when a source or adapter input file is changed, added or removed,
+when the host interface version differs,
 when it was compiled for another platform, or when `environment()` returns
 something else than it did. If `environment()` returns `None`, for example on a
 machine without the compiler, the compiled build is still used. In a library (a

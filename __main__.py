@@ -85,7 +85,12 @@ def run_command(rest: list):
         return run(name, execute, artifact)
     if mode == "interpreter":
         return run(name, execute)
-    return run(name, execute, artifact if build.fresh(artifact) else None)
+    if build.fresh(artifact):
+        return run(name, execute, artifact)
+    if artifact.is_file():
+        print(f"{GRAY}{artifact} is stale: running the sources (compile again to use a build){DEFAULT}",
+              file=sys.stderr)
+    return run(name, execute)
 
 
 def compile_command(rest: list):

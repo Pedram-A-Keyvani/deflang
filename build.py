@@ -25,12 +25,13 @@ from typing import List, Optional, Tuple
 
 from deflang import kernel as kernels
 from deflang.adapters import adapter_inputs, load_body_adapter
+from deflang.body_host import HOST_VERSION
 from deflang.exception import DefException
 from deflang.execute import Execute
 from deflang.ir import lower_program
 from deflang.values import Variables
 
-FORMAT = 4
+FORMAT = 5
 SUFFIX = ".defbuild"
 
 
@@ -156,6 +157,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
 
     artifact = {
         "format": FORMAT,
+        "host_version": HOST_VERSION,
         "target": target_name,
         "program": str(file),
         "definitions": list(execute.definitions),
@@ -179,6 +181,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         pickle.dump(artifact, stream, protocol=pickle.HIGHEST_PROTOCOL)
     manifest_for(target).write_text(json.dumps({
         "format": FORMAT,
+        "host_version": HOST_VERSION,
         "program": str(file),
         "artifact": target.name,
         "ir_artifact": ir_target.name,
@@ -208,6 +211,8 @@ def fresh(artifact: Path) -> bool:
         if not ir_path.is_file():
             return False
         if data.get("format") != FORMAT or data.get("artifact") != artifact.name:
+            return False
+        if data.get("host_version") != HOST_VERSION:
             return False
         if data.get("target") not in (None, target_platform()):
             return False
@@ -242,6 +247,9 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
         data = pickle.load(stream)
     if data.get("format") != FORMAT:
         raise DefException(f"{artifact} is a build of another def-lang version")
+    if data.get("host_version") != HOST_VERSION:
+        raise DefException(f"{artifact} was compiled for host interface {data.get('host_version')}; "
+                           f"this def-lang has {HOST_VERSION}")
     if data.get("target") not in (None, target_platform()):
         raise DefException(f"{artifact} was compiled for {data['target']}, not {target_platform()}")
     # Adapter implementations belong to the libraries that declare them. Restore

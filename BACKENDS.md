@@ -68,6 +68,7 @@ error. Adapters must translate the same tags and failures at their foreign
 language boundary. Errors raised by host operations return through the body call
 as def-lang errors.
 
+The surface is versioned (`HOST_VERSION`, listed in [ADAPTERS.md](ADAPTERS.md)).
 This Python-kernel host surface is a first contract, not yet a stable C ABI. A
 native adapter can initially use a thin in-process bridge around these
 operations. Before shipping standalone native applications, freeze a versioned
@@ -158,7 +159,8 @@ builds must preserve those semantics through one of these explicit paths:
 - JIT-compile newly added or changed definitions when they appear; or
 - require an explicit dynamic-runtime mode for the affected feature.
 
-There should be no silent switch to an interpreter. A build should say which
+There should be no silent switch to an interpreter (`def-lang run` says when it
+ignores a stale build). A build should say which
 features use AOT code, JIT code, or a runtime, and compilation should fail if the
 selected profile forbids a required mode.
 

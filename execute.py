@@ -17,7 +17,7 @@ from typing import Callable, List, Optional
 
 from deflang import kernel as kernels
 from deflang.adapters import BodyAdapter, PythonBodyAdapter, adapter_inputs, load_body_adapter
-from deflang.body_host import BodyHost, to_host_value
+from deflang.body_host import BodyHost, from_host_value, to_host_value
 from deflang.definition import SLOT_REGEX, Definition, Hook
 from deflang.exception import DefException
 from deflang.tree import Parser
@@ -1093,9 +1093,9 @@ class Execute:
             prepared = self._prepared_body(definition, adapter)
             if definition.language == "python" and isinstance(adapter, PythonBodyAdapter):
                 return adapter.call(self, prepared, arguments)
-            result = adapter.call(BodyHost(self, definition, arguments), prepared, arguments)
-            to_host_value(result)  # validate the foreign result before it enters kernel state
-            return result
+            host = BodyHost(self, definition, arguments)
+            result = adapter.call(host, prepared, [to_host_value(value) for value in arguments])
+            return from_host_value(result)  # only portable values enter kernel state
         entry = self.kernel["language"].get(definition.language)
         if entry is None or entry.does is None or not entry.does.body:
             raise DefException(f"language {definition.language} has no `does`: write the Python that runs it under `does`, one level in")

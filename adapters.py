@@ -12,6 +12,7 @@ from pathlib import Path
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
+from deflang.body_host import HOST_VERSION
 from deflang.exception import DefException
 
 
@@ -19,6 +20,7 @@ class BodyAdapter(Protocol):
     """The lifecycle a body language implements for one def-lang kernel."""
 
     version: str
+    host_version: int  # library adapters: the BodyHost version they are written for
 
     def prepare(self, engine, definition) -> Any:
         """Compile or otherwise prepare a definition's body."""
@@ -133,4 +135,11 @@ def load_body_adapter(language: str, declaration: str, relative_to: Path):
             raise DefException(f"body adapter {language!r} has no callable {method}()")
     if not isinstance(getattr(adapter, "version", None), (str, int)):
         raise DefException(f"body adapter {language!r} must declare a string or integer version")
+    wanted = getattr(adapter, "host_version", None)
+    if type(wanted) is not int:
+        raise DefException(f"body adapter {language!r} must declare host_version, the version of "
+                           f"the host interface it is written for (this def-lang has {HOST_VERSION})")
+    if wanted != HOST_VERSION:
+        raise DefException(f"body adapter {language!r} is written for host interface {wanted}; "
+                           f"this def-lang has {HOST_VERSION}")
     return language, adapter, module, module_path
