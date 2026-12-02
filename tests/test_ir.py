@@ -202,6 +202,48 @@ class IRPhraseIndexTests(unittest.TestCase):
             loaded = load_ir(ir_path, expected_sha256=manifest["ir_sha256"])
             self.assertEqual(len(loaded["program_definitions"]), 1)
 
+    def test_language_entry_loads_an_external_adapter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            library = root / "libraries" / "toy"
+            library.mkdir(parents=True)
+            (library / "library.toml").write_text(
+                'name = "toy"\nversion = "1"\n', encoding="utf-8")
+            (library / "main.def").write_text(
+                "language toy\n"
+                "    editor python\n"
+                "    adapter adapter.py:ToyAdapter\n",
+                encoding="utf-8",
+            )
+            (library / "adapter.py").write_text(
+                "class ToyAdapter:\n"
+                "    version = 'test-1'\n"
+                "    def prepare(self, engine, definition):\n"
+                "        return '\\n'.join(definition.body)\n"
+                "    def call(self, host, prepared, arguments):\n"
+                "        return {'language': host.language, 'argument': host.argument(0), 'body': prepared.strip()}\n"
+                "    def release(self, prepared):\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            program = root / "main.def"
+            program.write_text(
+                "use toy\n"
+                "toy A0 echoed\n"
+                "    body from external adapter\n"
+                '"hello" echoed\n',
+                encoding="utf-8",
+            )
+            artifact = compile_program(str(program))
+            engine = Execute(output=lambda value: None)
+            lines = load(artifact, engine)
+            results = []
+            run_lines(engine, lines, output=results.append)
+
+            self.assertEqual(results, [{
+                "language": "toy", "argument": "hello", "body": "body from external adapter",
+            }])
+
     def test_ir_retains_entries_hooks_and_replacements(self):
         engine = Execute(output=lambda value: None)
         modifier = Entry("modifier", "internal", fields={"visibility": "file"})
