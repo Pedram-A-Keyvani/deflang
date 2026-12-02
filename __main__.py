@@ -101,7 +101,10 @@ def compile_command(rest: list):
     if len(rest) != 1:
         print(__doc__.strip())
         return 2
-    print(build.compile_program(rest[0], output))
+    artifact = build.compile_program(rest[0], output)
+    print(artifact)
+    for line in build.mode_summary(artifact):
+        print(line, file=sys.stderr)
     return 0
 
 

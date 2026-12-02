@@ -6,11 +6,12 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from deflang.build import compile_program, fresh, ir_artifact_for, load, manifest_for, run_lines
+from deflang.build import compile_program, fresh, ir_artifact_for, load, manifest_for, mode_summary, run_lines
 from deflang.definition import Definition, Hook
-from deflang.execute import Execute
 from deflang.exception import DefException
+from deflang.execute import Execute
 from deflang.kernel import Entry
 from deflang.ir import (
     IRCall, IRExpressionParser, IRLiteral, IRName, IRPhraseIndex,
@@ -251,6 +252,85 @@ class IRPhraseIndexTests(unittest.TestCase):
             self.assertEqual(results, [{
                 "language": "toy", "argument": "hello", "body": "body from external adapter",
             }])
+
+    def make_toy_program(self, root):
+        """A program using a toy library whose adapter compiles, and one that cannot."""
+        for name, extra in (
+            ("toy", "    def compile(self, engine, definitions, output_dir):\n"
+                    "        return {index: {} for index in range(len(definitions))}\n"
+                    "    def load(self, engine, definition, artifact, module_dir):\n"
+                    "        return None\n"
+                    "    def environment(self):\n"
+                    "        import os\n"
+                    "        found = os.environ.get('TOY_COMPILER')\n"
+                    "        return {'compiler': found} if found else None\n"),
+            ("slow", ""),
+        ):
+            library = root / "libraries" / name
+            library.mkdir(parents=True)
+            (library / "library.toml").write_text(f'name = "{name}"\nversion = "1"\n', encoding="utf-8")
+            (library / "main.def").write_text(
+                f"language {name}\n    adapter adapter.py:Adapter\n", encoding="utf-8")
+            (library / "adapter.py").write_text(
+                "class Adapter:\n"
+                "    version = '1'\n"
+                "    def prepare(self, engine, definition):\n"
+                "        return None\n"
+                "    def call(self, host, prepared, arguments):\n"
+                "        return None\n"
+                "    def release(self, prepared):\n"
+                "        pass\n" + extra, encoding="utf-8")
+        program = root / "main.def"
+        program.write_text("use toy\nuse slow\ntoy one\n    x\nslow two\n    y\n", encoding="utf-8")
+        return program
+
+    def test_manifest_says_how_each_body_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            artifact = compile_program(str(self.make_toy_program(Path(folder).resolve())))
+            manifest = json.loads(manifest_for(artifact).read_text(encoding="utf-8"))
+            modes = {body["source"]: body["mode"] for body in manifest["bodies"]}
+
+            self.assertEqual(modes, {"one": "compiled", "two": "runtime"})
+            self.assertEqual(mode_summary(artifact), [
+                "slow: 0 compiled, 1 prepared at run time",
+                "toy: 1 compiled, 0 prepared at run time",
+            ])
+
+    def test_build_is_stale_after_adapter_inputs_change(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, TOY_COMPILER="1"):
+            root = Path(folder).resolve()
+            program = self.make_toy_program(root)
+            library = root / "libraries" / "toy"
+            artifact = compile_program(str(program))
+            self.assertTrue(fresh(artifact))
+
+            (library / "__pycache__").mkdir(exist_ok=True)
+            (library / "__pycache__" / "adapter.pyc").write_bytes(b"x")
+            self.assertTrue(fresh(artifact), "caches are not inputs")
+            for name in ("template.rs", "templates/new.py"):
+                added = library / name
+                added.parent.mkdir(exist_ok=True)
+                added.write_text("x", encoding="utf-8")
+                self.assertFalse(fresh(artifact), f"added {name}")
+                artifact = compile_program(str(program))
+                added.write_text("changed", encoding="utf-8")
+                os.utime(added, ns=(1, 1))
+                self.assertFalse(fresh(artifact), f"changed {name}")
+                added.unlink()
+                self.assertFalse(fresh(artifact), f"removed {name}")
+                artifact = compile_program(str(program))
+
+    def test_build_is_stale_for_another_compiler_or_platform(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, TOY_COMPILER="1"):
+            artifact = compile_program(str(self.make_toy_program(Path(folder).resolve())))
+            os.environ["TOY_COMPILER"] = "2"
+            self.assertFalse(fresh(artifact))
+            del os.environ["TOY_COMPILER"]
+            self.assertTrue(fresh(artifact), "without a compiler the build is still used")
+            with patch("deflang.build.target_platform", return_value="other-cpu"):
+                self.assertFalse(fresh(artifact))
+                with self.assertRaisesRegex(DefException, "not other-cpu"):
+                    load(artifact, Execute(output=lambda value: None))
 
     def test_ir_retains_entries_hooks_and_replacements(self):
         engine = Execute(output=lambda value: None)

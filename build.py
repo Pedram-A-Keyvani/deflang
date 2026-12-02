@@ -9,23 +9,28 @@ have, plus the lines that still have to run and the file contexts they ran in;
 evaluator (see KERNEL.md).
 
 A JSON manifest next to the artifact records the sources it came from, so
-`run` can tell whether a build is still fresh.
+`run` can tell whether a build is still fresh. It also says how each body will
+run: "compiled" (in the build), "runtime" (its adapter prepares it when it is
+first called) or "language" (its language's `does` runs it).
 """
 import hashlib
 import json
 import pickle
+import platform
 import shutil
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from deflang import kernel as kernels
+from deflang.adapters import adapter_inputs, load_body_adapter
 from deflang.exception import DefException
 from deflang.execute import Execute
 from deflang.ir import lower_program
 from deflang.values import Variables
 
-FORMAT = 3
+FORMAT = 4
 SUFFIX = ".defbuild"
 
 
@@ -55,6 +60,66 @@ def ir_artifact_for(artifact: Path) -> Path:
     return artifact.with_name(artifact.name + ".ir.json")
 
 
+def target_platform() -> str:
+    """The platform native artifacts are built for."""
+    return f"{sys.platform}-{platform.machine().lower()}"
+
+
+def _all_definitions(definitions, entries: dict):
+    """Every definition of a program: its own, entries' `does` and `words`, and hook bodies."""
+    def walk(definition):
+        if definition is None:
+            return
+        yield definition
+        for hook in getattr(definition, "hooks", ()):
+            yield from walk(hook.definition)
+
+    for definition in definitions:
+        yield from walk(definition)
+    for kind in kernels.KINDS:
+        for entry in entries.get(kind, {}).values():
+            yield from walk(getattr(entry, "does", None))
+            yield from walk(getattr(entry, "words", None))
+            for hook in getattr(entry, "hooks", ()):
+                yield from walk(hook.definition)
+
+
+def _body_modes(execute: Execute, body_artifacts: dict) -> list:
+    """How each body of the program will run in this build."""
+    compiled = {id(execute.definitions[int(index)]) for index in body_artifacts}
+    found, seen = [], set()
+    for definition in _all_definitions(execute.definitions, execute.kernel):
+        if id(definition) in seen or not definition.body:
+            continue
+        seen.add(id(definition))
+        if id(definition) in compiled:
+            mode = "compiled"
+        elif definition.language in execute.body_adapters:
+            mode = "runtime"
+        else:
+            mode = "language"
+        found.append({"source": definition.source, "language": definition.language, "mode": mode,
+                      "file": str(definition.file) if definition.file is not None else None})
+    return found
+
+
+def _environment(adapter) -> Optional[dict]:
+    describe = getattr(adapter, "environment", None)
+    return describe() if describe is not None else None
+
+
+def mode_summary(artifact: Path) -> List[str]:
+    """One line per library-adapter language: how many of its bodies run which way."""
+    data = json.loads(manifest_for(artifact).read_text())
+    lines = []
+    for language in sorted(data.get("adapters", {})):
+        modes = [body["mode"] for body in data["bodies"] if body["language"] == language]
+        if modes:
+            lines.append(f"{language}: {modes.count('compiled')} compiled, "
+                         f"{modes.count('runtime')} prepared at run time")
+    return lines
+
+
 def _settings(place: dict) -> dict:
     """What a compiled build keeps of a file: how it is read, not its values."""
     return {key: place[key] for key in ("comment", "argument", "indent", "names") if key in place}
@@ -80,9 +145,18 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         shutil.rmtree(modules_dir)
     body_artifacts, adapter_versions = execute.compile_body_adapters(modules_dir)
     ir = lower_program(execute)
+    bodies = _body_modes(execute, body_artifacts)
+    target_name = target_platform() if body_artifacts else None
+    compiled_languages = {execute.definitions[int(index)].language for index in body_artifacts}
+    adapters = {
+        language: dict(source, environment=_environment(execute.body_adapters[language])
+                       if language in compiled_languages else None)
+        for language, source in execute.adapter_sources.items()
+    }
 
     artifact = {
         "format": FORMAT,
+        "target": target_name,
         "program": str(file),
         "definitions": list(execute.definitions),
         "entries": {kind: dict(execute.kernel[kind]) for kind in kernels.KINDS},
@@ -112,6 +186,9 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
         "definitions": len(execute.definitions),
         "lines": len(execute.compiled_lines),
         "adapter_versions": adapter_versions,
+        "adapters": adapters,
+        "bodies": bodies,
+        "target": target_name,
         "sources": sources,
     }, indent=2, sort_keys=True) + "\n")
     return target
@@ -130,12 +207,31 @@ def fresh(artifact: Path) -> bool:
         ir_path = artifact.with_name(ir_name)
         if not ir_path.is_file():
             return False
-        return (data.get("format") == FORMAT and
-                data.get("artifact") == artifact.name and
-                all(Path(path).is_file() and Path(path).stat().st_mtime_ns == time
-                    for path, time in data.get("sources", {}).items()))
-    except (DefException, OSError, TypeError, ValueError):
+        if data.get("format") != FORMAT or data.get("artifact") != artifact.name:
+            return False
+        if data.get("target") not in (None, target_platform()):
+            return False
+        if not all(Path(path).is_file() and Path(path).stat().st_mtime_ns == time
+                   for path, time in data.get("sources", {}).items()):
+            return False
+        return all(_adapter_unchanged(language, recorded)
+                   for language, recorded in data.get("adapters", {}).items())
+    except (DefException, KeyError, OSError, TypeError, ValueError):
         return False
+
+
+def _adapter_unchanged(language: str, recorded: dict) -> bool:
+    """No input file added or removed, and the same compiler environment."""
+    folder = Path(recorded["folder"])
+    module = (folder / recorded["declaration"].rpartition(":")[0]).resolve()
+    if [str(path) for path in adapter_inputs(module, folder)] != recorded["inputs"]:
+        return False
+    if recorded["environment"] is None:
+        return True
+    adapter = load_body_adapter(language, recorded["declaration"], folder)[1]
+    now = _environment(adapter)
+    # without the compiler the build cannot be remade, and can still be run
+    return now is None or now == recorded["environment"]
 
 
 def load(artifact: Path, execute: Execute) -> List[Tuple]:
@@ -146,6 +242,8 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
         data = pickle.load(stream)
     if data.get("format") != FORMAT:
         raise DefException(f"{artifact} is a build of another def-lang version")
+    if data.get("target") not in (None, target_platform()):
+        raise DefException(f"{artifact} was compiled for {data['target']}, not {target_platform()}")
     # Adapter implementations belong to the libraries that declare them. Restore
     # those registrations from the language entries before validating adapter versions.
     for language, entry in data.get("entries", {}).get("language", {}).items():
@@ -188,21 +286,8 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
     # library-local hooks are modes in a build; restore them with this engine, so
     # `later`'s lines remember the file of the line that calls them. Hook bodies are
     # Definitions too, and travel inside the definition they act on.
-    def restore(definition):
-        if definition is None:
-            return
+    for definition in _all_definitions(execute.definitions, execute.kernel):
         definition.restore_hooks(execute)
-        for hook in getattr(definition, "hooks", ()):
-            restore(hook.definition)
-
-    for definition in execute.definitions:
-        restore(definition)
-    for kind in kernels.KINDS:
-        for entry in execute.kernel[kind].values():
-            for definition in (getattr(entry, "does", None), getattr(entry, "words", None)):
-                restore(definition)
-            for hook in getattr(entry, "hooks", ()):
-                restore(hook.definition)
     execute._language.refresh(execute.definitions, execute.kernel["aliases"])
     return [tuple(line) for line in data.get("lines", ())]
 

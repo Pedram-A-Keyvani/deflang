@@ -41,7 +41,8 @@ entry names its adapter explicitly with a relative module path and class, such a
 `adapter adapter.py:RustBodyAdapter`. The kernel loads that module relative to the
 file containing the language entry and registers it for that language. The
 `language/rust` library in `deflang-lib` uses this mechanism; the kernel contains
-only the shared protocol and loader. Builds track adapter modules as source inputs.
+only the shared protocol and loader. Builds track an adapter library's files, the target platform and the compiler an
+adapter reports, and record how each body will run.
 See [ADAPTERS.md](ADAPTERS.md) for the library layout and implementation steps.
 
 The library declares the adapter's language name, while the adapter reports its

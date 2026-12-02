@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from deflang import kernel as kernels
-from deflang.adapters import BodyAdapter, PythonBodyAdapter, load_body_adapter
+from deflang.adapters import BodyAdapter, PythonBodyAdapter, adapter_inputs, load_body_adapter
 from deflang.body_host import BodyHost, to_host_value
 from deflang.definition import SLOT_REGEX, Definition, Hook
 from deflang.exception import DefException
@@ -58,6 +58,8 @@ class Execute:
         }
         self._body_adapter_modules: dict[str, tuple] = {}
         self._adapter_file_times: dict[Path, int] = {}
+        # per language with a library adapter: its declaration and input files
+        self.adapter_sources: dict[str, dict] = {}
         self._prepared_bodies: dict[int, tuple] = {}
         self._body_artifacts: dict[int, object] = {}
         # lines a def runs (run_lines) have the indent and comment marker of the file the
@@ -153,9 +155,13 @@ class Execute:
             sys.modules.pop(module.__name__, None)
             raise
         self._body_adapter_modules[language] = (module_path, adapter, module)
-        self._adapter_file_times[module_path] = module_path.stat().st_mtime_ns
-        for source in module_path.parent.rglob("*.py"):
+        inputs = adapter_inputs(module_path, relative_to)
+        for source in inputs:
             self._adapter_file_times[source] = source.stat().st_mtime_ns
+        self.adapter_sources[language] = {
+            "declaration": declaration, "folder": str(Path(relative_to).resolve()),
+            "inputs": [str(source) for source in inputs],
+        }
 
     def compile_body_adapters(self, output_dir: Path):
         """Compile body groups for adapters that provide a native compiler.

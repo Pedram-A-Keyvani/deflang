@@ -36,6 +36,9 @@ class BodyAdapter(Protocol):
     #
     #   compile(engine, definitions, output_dir) -> {index: serializable artifact}
     #   load(engine, definition, artifact, module_dir) -> prepared body
+    #   environment() -> {name: text} | None
+    #       what the artifacts depend on outside the adapter's files, such as the
+    #       compiler version; None when it cannot be told (no compiler installed)
     #
     # A compiler must return one artifact for every definition it receives. This
     # keeps the build from silently interpreting a body that was meant to compile.
@@ -55,6 +58,30 @@ class PythonBodyAdapter:
 
     def release(self, prepared) -> None:
         pass
+
+
+def adapter_inputs(module_path: Path, declared_in: Path) -> list:
+    """The files a build made by this adapter depends on.
+
+    In a library (a folder with library.toml, from the module's folder up to the
+    declaring file's), every file counts: helpers may be templates or sources in
+    any language. Elsewhere, as in a program's own folder, only Python files do.
+    """
+    top = Path(declared_in).resolve()
+    folder, pattern = module_path.parent, "*.py"
+    for candidate in (module_path.parent, *module_path.parent.parents):
+        if not candidate.is_relative_to(top):
+            break
+        if (candidate / "library.toml").is_file():
+            folder, pattern = candidate, "*"
+            break
+
+    def counts(path: Path) -> bool:
+        parts = path.relative_to(folder).parts
+        return not (path.suffix == ".pyc" or any(
+            part == "__pycache__" or part.startswith(".") or ".defbuild" in part for part in parts))
+
+    return sorted(path for path in folder.rglob(pattern) if path.is_file() and counts(path))
 
 
 def load_body_adapter(language: str, declaration: str, relative_to: Path):

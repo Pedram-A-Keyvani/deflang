@@ -108,9 +108,31 @@ must not silently fall back to interpretation. Include target and ABI details in
 the adapter version or artifact metadata, and keep generated files under
 `output_dir`.
 
-The kernel records adapter versions and tracks the declared module and its Python
-files as build inputs. When a compiled program loads, it reads the language
-entry, loads the same adapter, and checks its recorded version.
+If the artifacts depend on something outside the library's files, such as the
+compiler, report it:
+
+```python
+def environment(self):
+    # Text values that change when a rebuild is needed; None if it cannot be told.
+    return {"dotnet": dotnet_version()}
+```
+
+## When a build is stale
+
+A build is stale when a source or adapter input file is changed, added or removed,
+when it was compiled for another platform, or when `environment()` returns
+something else than it did. If `environment()` returns `None`, for example on a
+machine without the compiler, the compiled build is still used. In a library (a
+folder with `library.toml`) every file is an adapter input, except hidden files,
+Python caches and build outputs; elsewhere only Python files are.
+
+The manifest says how each body runs: `compiled`, `runtime` (the adapter prepares
+it on its first call) or `language` (the language's `does` runs it). `compile`
+prints these counts for each library adapter. Only definitions are compiled;
+adapter-language bodies of hooks and entries are prepared at run time.
+
+The kernel records adapter versions too. When a compiled program loads, it reads
+the language entry, loads the same adapter, and checks its recorded version.
 
 See [BACKENDS.md](BACKENDS.md) for the full Deflang value contract, performance
 guidance, and the current Rust adapter example.
