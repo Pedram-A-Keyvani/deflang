@@ -42,6 +42,7 @@ entry names its adapter explicitly with a relative module path and class, such a
 file containing the language entry and registers it for that language. The
 `language/rust` library in `deflang-lib` uses this mechanism; the kernel contains
 only the shared protocol and loader. Builds track adapter modules as source inputs.
+See [ADAPTERS.md](ADAPTERS.md) for the library layout and implementation steps.
 
 The library declares the adapter's language name, while the adapter reports its
 compiler/runtime requirements, supported value types, and supported host

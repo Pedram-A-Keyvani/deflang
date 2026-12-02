@@ -120,6 +120,7 @@ define its language; use it only with trusted program sources.
 - [KERNEL.md](KERNEL.md): interpreter model and Python interface.
 - [KERNEL-EXTENSIONS.md](KERNEL-EXTENSIONS.md): extending the interpreter.
 - [BACKENDS.md](BACKENDS.md): design for compiling def-lang programs to different targets.
+- [ADAPTERS.md](ADAPTERS.md): writing and packaging a body-language adapter.
 
 Library words and examples are documented in their repositories. Start with the
 [core library](https://github.com/Pedram-A-Keyvani/deflang-lib/tree/main/core).

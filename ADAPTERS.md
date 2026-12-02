@@ -1,0 +1,116 @@
+# Writing a body-language adapter
+
+A body adapter is an optional plugin that runs the indented body of a Deflang
+definition. It does not implement Deflang phrases, modifiers, statements, hooks,
+scopes, or variables. Those remain in the one Deflang kernel.
+
+## Package a language library
+
+An adapter and its language declaration can live together in one library:
+
+```text
+language/csharp/
+├── library.toml
+├── main.def
+└── adapter.py
+```
+
+`library.toml` names the installable library:
+
+```toml
+name = "csharp"
+version = "0.1.0"
+```
+
+`main.def` declares the Deflang body language and explicitly names its adapter:
+
+```def
+language csharp
+    editor csharp
+    adapter adapter.py:CSharpAdapter
+```
+
+The adapter module path is relative to the `.def` file containing the language
+entry. The class name after `:` identifies the implementation. This keeps the
+adapter choice visible alongside the language declaration.
+
+After publishing the library, a program installs and imports it:
+
+```console
+def-lang install https://example.com/deflang-languages.git#language/csharp
+```
+
+```def
+use csharp
+
+csharp A0 greeting
+    // C# body
+```
+
+`use csharp` loads the explicitly named Python adapter module. Importing an
+adapter executes its Python code, so treat adapter libraries as executable
+dependencies and install trusted sources.
+
+## Implement the runtime contract
+
+The adapter class declares a version and implements three methods:
+
+```python
+class CSharpAdapter:
+    version = "1"
+
+    def prepare(self, engine, definition):
+        # Compile or prepare this definition's body once.
+        source = "\n".join(definition.body)
+        return compile_csharp(source)
+
+    def call(self, host, prepared, arguments):
+        # Run the prepared body with these bound Deflang values and host callbacks.
+        return prepared.invoke(arguments, host)
+
+    def release(self, prepared):
+        prepared.dispose()
+```
+
+`compile_csharp` and the returned object's methods above stand for the selected
+C# toolchain and runtime. The adapter owns those details. It can instead prepare
+an interpreter, JIT, virtual machine, or in-process native library.
+
+`host` implements the shared `BodyHost` API: it exposes arguments, variables,
+the answer, current file and program, phrase and line calls, output, and active
+hook-cycle state. Values crossing the boundary are none, booleans, signed
+64-bit integers, finite numbers, text, bytes, nested lists, text-keyed tables,
+`Code`, and `Line`. Reject unsupported values with clear Deflang errors rather
+than silently converting them.
+
+The adapter returns one Deflang value or raises a Deflang error. The kernel
+validates the result before it enters program state. Implementations should keep
+loops and data-heavy work inside the foreign body and batch host interactions to
+limit boundary overhead.
+
+## Add ahead-of-time compilation
+
+An adapter may also provide `compile` and `load` methods:
+
+```python
+def compile(self, engine, definitions, output_dir):
+    # Return one serializable artifact record for every definition, or fail.
+    ...
+
+def load(self, engine, definition, artifact, module_dir):
+    # Load that definition from the compiled build.
+    ...
+```
+
+`compile` returns a dictionary keyed by each definition's zero-based index in
+the list it received. Partial results are rejected: a body selected for AOT
+must not silently fall back to interpretation. Include target and ABI details in
+the adapter version or artifact metadata, and keep generated files under
+`output_dir`.
+
+The kernel records adapter versions and tracks the declared module and its Python
+files as build inputs. When a compiled program loads, it reads the language
+entry, loads the same adapter, and checks its recorded version.
+
+See [BACKENDS.md](BACKENDS.md) for the full Deflang value contract, performance
+guidance, and the current Rust adapter example.
