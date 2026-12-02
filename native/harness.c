@@ -2,13 +2,17 @@
  * It implements the host table, loads modules and runs the conformance tests. It is
  * not the runtime: its variables, phrases and output are only what the tests need.
  *
- *   harness MODULE OTHER_VERSION_MODULE     run the tests
- *   harness --bench MODULE                  time the boundary
+ *   harness LANGUAGE MODULE OTHER_VERSION_MODULE   run the tests on one module
+ *   harness --together RUST_MODULE GO_MODULE        run both in one program
+ *   harness --bench LANGUAGE MODULE                 time the boundary
+ *
+ * Built with -DSTATIC_MODULES and linked with both modules, a MODULE is "static".
  */
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +115,7 @@ struct dl_context {
     dl_value answer;
     char *error;             /* of the last failed operation */
     char *failure;           /* what the body said with fail() */
+    dl_text language;        /* of the running body */
 };
 
 static pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -170,6 +175,7 @@ static dl_context *new_context(const dl_context *from) {
     dl_context *c = calloc(1, sizeof *c);
     atomic_init(&c->open_forks, 0);
     c->answer = none_value();
+    if (from) c->language = from->language;
     if (from)
         for (size_t i = 0; i < from->locals.count; i++)
             store(&c->locals, from->locals.entries[i].name, from->locals.entries[i].value);
@@ -425,9 +431,10 @@ static dl_status op_say(dl_context *c, dl_value v) {
 }
 
 static dl_status op_info(dl_context *c, dl_info what, dl_value *out) {
-    static const char *answers[] = {"main.def", "/program", "rust", "a test body"};
+    static const char *answers[] = {"main.def", "/program", "", "a test body"};
     if ((unsigned)what > DL_SOURCE) return refuse(c, "unknown information");
-    *out = new_text(DL_TEXT, answers[what], strlen(answers[what]));
+    *out = what == DL_LANGUAGE ? new_text(DL_TEXT, c->language.data, c->language.length)
+                               : new_text(DL_TEXT, answers[what], strlen(answers[what]));
     return DL_OK;
 }
 
@@ -452,12 +459,24 @@ static const dl_host host = {
 
 static char load_error[256];
 
-static const dl_module *load(const char *path) {
-    void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!library) { snprintf(load_error, sizeof load_error, "%s", dlerror()); return NULL; }
-    const dl_module *(*describe)(void);
-    *(void **)&describe = dlsym(library, "dl_module_rust");
-    if (!describe) { snprintf(load_error, sizeof load_error, "no dl_module_rust"); return NULL; }
+#ifdef STATIC_MODULES
+const dl_module *dl_module_rust(void);
+const dl_module *dl_module_go(void);
+#endif
+
+static const dl_module *load(const char *language, const char *path) {
+    const dl_module *(*describe)(void) = NULL;
+    char symbol[64];
+    snprintf(symbol, sizeof symbol, "dl_module_%s", language);
+#ifdef STATIC_MODULES
+    if (!strcmp(path, "static")) describe = !strcmp(language, "go") ? dl_module_go : dl_module_rust;
+#endif
+    if (!describe) {
+        void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!library) { snprintf(load_error, sizeof load_error, "%s", dlerror()); return NULL; }
+        *(void **)&describe = dlsym(library, symbol);
+        if (!describe) { snprintf(load_error, sizeof load_error, "no %s", symbol); return NULL; }
+    }
     const dl_module *module = describe();
     if (module->version != DL_INTERFACE_VERSION || module->size < sizeof(dl_module)) {
         snprintf(load_error, sizeof load_error, "module is for interface %u; this runtime has %d",
@@ -485,6 +504,7 @@ static outcome invoke(const dl_module *m, dl_context *c, uint64_t id, size_t n, 
     for (size_t i = 0; i < m->count; i++) {
         if (m->bodies[i].definition != id) continue;
         free(c->failure); c->failure = NULL;
+        c->language = m->language;
         dl_value result = none_value();
         o.status = m->bodies[i].body(&host, c, n, arguments, &result);
         if (o.status == DL_OK) {
@@ -584,8 +604,8 @@ static void *call_many(void *given) {
     return NULL;
 }
 
-static int tests(const char *path, const char *other) {
-    const dl_module *m = load(path);
+static int tests(const char *language, const char *path, const char *other) {
+    const dl_module *m = load(language, path);
     if (!m) { printf("FAIL load: %s\n", load_error); return 1; }
     long before = atomic_load(&live_objects);
     dl_context *c = new_context(NULL);
@@ -677,7 +697,9 @@ static int tests(const char *path, const char *other) {
     report("call phrases, from several threads at once");
 
     o = invoke(m, c, STATE, 0, NULL);
-    CHECK(o.status == DL_OK && o.result.kind == DL_TEXT && !strcmp(o.result.as.object->data, "main.def rust 42"));
+    char expected[64];
+    snprintf(expected, sizeof expected, "main.def %s 42", language);
+    CHECK(o.status == DL_OK && o.result.kind == DL_TEXT && !strcmp(o.result.as.object->data, expected));
     release_value(o.result);
     CHECK(c->answer.as.integer == 42);
     report("answer, variables and information");
@@ -686,7 +708,7 @@ static int tests(const char *path, const char *other) {
     CHECK(o.status == DL_ERROR && !strcmp(o.message, "numbers must be finite"));
     report("values the runtime refuses");
 
-    CHECK(load(other) == NULL && strstr(load_error, "interface 3"));
+    CHECK(load("other", other) == NULL && strstr(load_error, "interface 3"));
     report("a module of another version is refused");
 
     clear(&c->locals);
@@ -715,10 +737,11 @@ static double best(const dl_module *m, dl_context *c, uint64_t id, size_t n, con
     return least;
 }
 
-static int bench(const char *path) {
-    const dl_module *m = load(path);
+static int bench(const char *language, const char *path) {
+    const dl_module *m = load(language, path);
     if (!m) { printf("load: %s\n", load_error); return 1; }
     dl_context *c = new_context(NULL);
+    c->language = m->language;
     static int64_t numbers[10000];
     for (int i = 0; i < 10000; i++) numbers[i] = i;
     dl_value list; op_make_ints(c, numbers, 10000, &list);
@@ -731,11 +754,103 @@ static int bench(const char *path) {
     return 0;
 }
 
+/* ------------------------------------------------------------ two languages at once */
+
+static void interrupted(int signal_number) { (void)signal_number; atomic_store(&stopping, 1); }
+
+typedef struct { const dl_module *module; uint64_t id; size_t count; dl_value arguments[2]; outcome result; } job;
+static void *run_job(void *given) {
+    job *j = given;
+    dl_context *c = new_context(NULL);
+    j->result = invoke(j->module, c, j->id, j->count, j->arguments);
+    free_context(c);
+    return NULL;
+}
+
+static void both(job jobs[2]) {
+    pthread_t threads[2];
+    for (int i = 0; i < 2; i++) pthread_create(&threads[i], NULL, run_job, &jobs[i]);
+    for (int i = 0; i < 2; i++) pthread_join(threads[i], NULL);
+}
+
+static int together(const char *rust_path, const char *go_path) {
+    /* the runtime takes the interrupt before any language runtime starts */
+    struct sigaction action = {0}, now_set;
+    action.sa_handler = interrupted;
+    action.sa_flags = SA_ONSTACK; /* Go requires it of handlers it did not install */
+    sigaction(SIGINT, &action, NULL);
+
+    const dl_module *m[2];
+    m[0] = load("rust", rust_path);
+    if (!m[0]) { printf("FAIL load rust: %s\n", load_error); return 1; }
+    m[1] = load("go", go_path);
+    if (!m[1]) { printf("FAIL load go: %s\n", load_error); return 1; }
+    long before = atomic_load(&live_objects);
+    dl_context *c = new_context(NULL);
+    outcome o;
+
+    sigaction(SIGINT, NULL, &now_set);
+    CHECK(now_set.sa_handler == interrupted);
+    report("both load, and the runtime keeps its interrupt handler");
+
+    for (int from = 0; from < 2; from++) {
+        o = invoke(m[from], c, BUILD, 0, NULL); CHECK(o.status == DL_OK);
+        dl_value made = o.result;
+        o = invoke(m[!from], c, ECHO, 1, &made); CHECK(o.status == DL_OK && same(o.result, made));
+        release_value(o.result); release_value(made);
+    }
+    report("a value made by one language is read by the other");
+
+    pthread_t callers[8]; hammer hammers[8];
+    for (int i = 0; i < 8; i++) { hammers[i] = (hammer){m[i % 2], 0}; pthread_create(&callers[i], NULL, call_many, &hammers[i]); }
+    for (int i = 0; i < 8; i++) { pthread_join(callers[i], NULL); CHECK(hammers[i].wrong == 0); }
+    forget_output();
+    job saying[2] = {{m[0], SAY_THREADS, 2, {int_value(8), int_value(500)}, {0}},
+                     {m[1], SAY_THREADS, 2, {int_value(8), int_value(500)}, {0}}};
+    both(saying);
+    CHECK(saying[0].result.status == DL_OK && saying[1].result.status == DL_OK && said_count == 8000);
+    forget_output();
+    report("threads and goroutines call the host at the same time");
+
+    for (int round = 0; round < 20; round++) {
+        job panicking[2] = {{m[0], PANIC, 0, {{0}}, {0}}, {m[1], PANIC, 0, {{0}}, {0}}};
+        both(panicking);
+        CHECK(panicking[0].result.status == DL_ERROR && panicking[1].result.status == DL_ERROR);
+    }
+    report("panics in both, a Go fault among them, stay inside");
+
+    job looping[2] = {{m[0], CANCEL, 0, {{0}}, {0}}, {m[1], CANCEL, 0, {{0}}, {0}}};
+    pthread_t threads[2];
+    for (int i = 0; i < 2; i++) pthread_create(&threads[i], NULL, run_job, &looping[i]);
+    struct timespec wait = {0, 30000000};
+    nanosleep(&wait, NULL);
+    kill(getpid(), SIGINT); /* to the process: any thread of any runtime may take it */
+    for (int i = 0; i < 2; i++) pthread_join(threads[i], NULL);
+    CHECK(looping[0].result.status == DL_CANCELLED && looping[1].result.status == DL_CANCELLED);
+    atomic_store(&stopping, 0);
+    report("an interrupt cancels the loops of both");
+
+    forget_output();
+    for (int i = 0; i < 2; i++) { o = invoke(m[i], c, DETACHED, 0, NULL); CHECK(o.status == DL_OK); }
+    wait_for_detached();
+    CHECK(said_count == 2);
+    forget_output();
+    report("detached work of both outlives its call");
+
+    free_context(c);
+    CHECK(atomic_load(&live_objects) == before);
+    report("no value is left over");
+    free(said);
+    printf("%d failed\n", failures);
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(60); /* a test that hangs fails */
-    if (argc == 3 && !strcmp(argv[1], "--bench")) return bench(argv[2]);
-    if (argc == 3) return tests(argv[1], argv[2]);
-    fprintf(stderr, "usage: harness MODULE OTHER_VERSION_MODULE | harness --bench MODULE\n");
+    if (argc == 4 && !strcmp(argv[1], "--bench")) return bench(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--together")) return together(argv[2], argv[3]);
+    if (argc == 4) return tests(argv[1], argv[2], argv[3]);
+    fprintf(stderr, "usage: harness LANGUAGE MODULE OTHER | --together RUST GO | --bench LANGUAGE MODULE\n");
     return 2;
 }

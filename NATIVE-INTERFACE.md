@@ -1,7 +1,7 @@
 # The native body interface, version 2
 
-Status: proposal. A test harness and Rust bodies in [native/](native/README.md)
-exercise it; there is no native runtime yet.
+Status: proposal. A test harness with Rust and Go bodies in
+[native/](native/README.md) exercises it; there is no native runtime yet.
 
 This is the boundary between the native def-lang runtime and bodies compiled from
 any language ([MACHINE-CODE.md](MACHINE-CODE.md)). Version 1 is the Python
@@ -14,7 +14,7 @@ Python.
 - Every operation takes an execution context. Nothing is found through the
   current thread.
 - Host operations may be called from any thread. One context is used by one
-  thread at a time.
+  thread, goroutine or task at a time, which may move between threads.
 - Values are immutable. A body changes a variable by setting a new value.
 - Text is UTF-8 with a length and no terminator.
 - No panic or exception crosses the boundary.
@@ -212,16 +212,31 @@ There is one module per language in a program.
 The tables grow only at the end, and `size` lets a newer runtime serve an older
 module. Any other change raises the version.
 
+## Signals
+
+The runtime installs its handlers before any language runtime starts, with
+`SA_ONSTACK`, which Go requires. A language runtime keeps the handlers it needs for
+faults in its own code. Tested so far: an interrupt, with Rust and Go loaded.
+
+## Cost
+
+Each host operation costs a Go body far more than a Rust one: reading 10,000
+integers one by one took 605 us in Go and 59 us in Rust, and in bulk 12.5 us and
+7.4 us ([native/README.md](native/README.md)). Bodies handle collections in bulk.
+Only integers have bulk operations so far; floats and texts need them too, added
+at the end of the table.
+
 ## Notes by language
 
-These are expectations to test, not results.
-
-- **Rust:** catch panics at each entry and in spawned threads.
-- **Go:** built with `-buildmode=c-archive`; calling the table's function pointers
-  needs small C helpers. Memory the runtime keeps must be copied out of Go's heap.
-  A panic in a goroutine nothing recovers ends the program. Signal handling shared
-  with the runtime needs testing.
-- **C#:** NativeAOT with unmanaged entry points.
+- **Rust** (tried): catch panics at each entry and in spawned threads. The panic's
+  message goes to stderr unless the backend sets a hook.
+- **Go** (tried, 1.27): built with `-buildmode=c-archive` or `c-shared`, which
+  needs a C compiler. Calling the table's function pointers needs small C helpers,
+  and the module's description is C. The runtime copies what it keeps, so Go
+  strings and slices are passed as they are; an array of `dl_text` holds pointers,
+  so it is built in C memory. Every goroutine a body starts recovers its panics: one
+  nothing recovers ends the program.
+- **C#** (not tried): NativeAOT with unmanaged entry points.
 
 ## Proving it
 

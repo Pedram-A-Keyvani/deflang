@@ -26,7 +26,7 @@ versioned C ABI, which a backend maps to its language:
   produces machine code ahead of time, needs a JIT, or needs an interpreter;
 - a program is built with only the toolchains of the languages it uses.
 
-| Language | Expected route to machine code (not yet tested here) |
+| Language | Route to machine code (only Rust and Go are tried, in [native/](native/README.md)) |
 |---|---|
 | Rust, C, C++, Zig | native objects with a C ABI |
 | Go | `-buildmode=c-archive`, with the Go runtime linked in |

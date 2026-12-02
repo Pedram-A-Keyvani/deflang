@@ -179,11 +179,6 @@ unsafe extern "C" fn start(host: &'static dl::Host, raw: dl::Raw) -> i32 {
 
 const PHRASES: u64 = 13; // the ids are the positions below, as in harness.c
 
-#[cfg(not(other_version))]
-const BUILT_FOR: u32 = dl::VERSION;
-#[cfg(other_version)]
-const BUILT_FOR: u32 = dl::VERSION + 1;
-
 #[no_mangle]
 pub extern "C" fn dl_module_rust() -> *const dl::Module {
     static MODULE: std::sync::OnceLock<dl::Module> = std::sync::OnceLock::new();
@@ -198,7 +193,7 @@ pub extern "C" fn dl_module_rust() -> *const dl::Module {
             .map(|(definition, body)| dl::BodyEntry { definition: definition as u64, body }).collect();
         let entries = Box::leak(entries.into_boxed_slice());
         dl::Module {
-            version: BUILT_FOR,
+            version: dl::VERSION,
             size: std::mem::size_of::<dl::Module>() as u32,
             language: dl::Text::of("rust"),
             count: entries.len(),
