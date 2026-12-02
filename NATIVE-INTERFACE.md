@@ -1,6 +1,7 @@
 # The native body interface, version 2
 
-Status: proposal. Nothing here is implemented.
+Status: proposal. A test harness and Rust bodies in [native/](native/README.md)
+exercise it; there is no native runtime yet.
 
 This is the boundary between the native def-lang runtime and bodies compiled from
 any language ([MACHINE-CODE.md](MACHINE-CODE.md)). Version 1 is the Python
@@ -121,7 +122,7 @@ typedef struct {
     size_t count;
     const dl_body_entry *bodies;
     dl_status (*start)(const dl_host *, dl_context *); /* may be null */
-    void (*stop)(void);                                /* may be null */
+    void (*stop)(const dl_host *, dl_context *);       /* may be null */
 } dl_module;
 
 /* Each module exports one function named for its language:
@@ -143,18 +144,29 @@ typedef struct {
 `retain` and `release` do nothing for none, booleans, and numbers. Counting is
 safe across threads, and a value may be handed to any thread.
 
+The runtime checks every value it receives: floats are finite, booleans 0 or 1, a
+kind matches its object, text is UTF-8, and a table has each key once. `ints` asks
+for exactly the list's length.
+
 ## Errors
 
-An operation that returns `DL_ERROR` leaves its `out` values untouched; `error`
-gives the message. A body fails by calling `fail` and returning `DL_ERROR`. The
-runtime adds the source location and the phrase, so that messages match the
+An operation that does not return `DL_OK` leaves its `out` values untouched;
+`error` gives the message. A body fails by calling `fail` and returning
+`DL_ERROR`. It may also pass on `DL_CANCELLED` or `DL_UNSUPPORTED`. Its `result`
+counts only with `DL_OK`; the runtime sets it to none before the call. The last
+operation's message and what `fail` said are kept apart: an operation's error that
+a body handles fails nothing. The runtime adds the source location and the phrase, so that messages match the
 reference kernel's. A backend catches its language's panics and exceptions,
 including in threads it starts, and turns them into errors where the language
 allows it.
 
 ## Contexts and threads
 
-A context holds the current variables, answer, scopes, and hook cycle.
+A context holds the current variables, answer, scopes, and hook cycle. The one
+`start` gets lasts only for `start`. The runtime may call a body from several
+threads at once. The `dl_host` table stays valid until the program ends, and the
+runtime never unloads a module: a thread may still be returning from it after
+closing its context.
 
 | Context | Starts with | Lifetime |
 |---|---|---|
@@ -165,8 +177,11 @@ A context holds the current variables, answer, scopes, and hook cycle.
 Setting a variable in a forked or detached context does not change the parent's.
 Shared variables are the same everywhere, and each read and write of one is
 atomic. Each `say` writes its value whole; the order between threads is not
-defined. At program end the runtime waits for detached contexts. An error in one
-that nothing handles is printed and makes the program exit with a failure.
+defined. At program end the runtime waits for detached contexts, then calls each module's
+`stop`, where it releases what it still holds. A detached context that called
+`fail` before closing is reported, and the program exits with a failure. A fork
+left open fails the call; the runtime keeps it rather than free what a thread may
+still use.
 
 `cancelled` becomes true when the program is being stopped. Long loops check it
 and return `DL_CANCELLED`.

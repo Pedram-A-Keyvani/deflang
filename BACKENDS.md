@@ -92,7 +92,8 @@ promise that every language can be ahead-of-time compiled with identical costs.
 The target is a native executable in which any body language keeps what it offers,
 such as concurrency. [MACHINE-CODE.md](MACHINE-CODE.md) is the design and its
 stages; [NATIVE-INTERFACE.md](NATIVE-INTERFACE.md) is the proposed interface
-between the native runtime and compiled bodies. Neither is implemented.
+between the native runtime and compiled bodies, tried out with Rust bodies in
+[native/](native/README.md). There is no native runtime yet.
 
 There are two distinct milestones. A native body adapter can compile selected
 definition bodies to machine code while the current Python kernel still handles
