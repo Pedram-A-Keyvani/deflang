@@ -215,11 +215,17 @@ class IRPhraseIndexTests(unittest.TestCase):
                 "    adapter adapter.py:ToyAdapter\n",
                 encoding="utf-8",
             )
+            (library / "helper.py").write_text(
+                "def body_text(definition):\n"
+                "    return '\\n'.join(definition.body)\n",
+                encoding="utf-8",
+            )
             (library / "adapter.py").write_text(
+                "from .helper import body_text\n"
                 "class ToyAdapter:\n"
                 "    version = 'test-1'\n"
                 "    def prepare(self, engine, definition):\n"
-                "        return '\\n'.join(definition.body)\n"
+                "        return body_text(definition)\n"
                 "    def call(self, host, prepared, arguments):\n"
                 "        return {'language': host.language, 'argument': host.argument(0), 'body': prepared.strip()}\n"
                 "    def release(self, prepared):\n"
@@ -235,6 +241,8 @@ class IRPhraseIndexTests(unittest.TestCase):
                 encoding="utf-8",
             )
             artifact = compile_program(str(program))
+            manifest = json.loads(manifest_for(artifact).read_text(encoding="utf-8"))
+            self.assertIn(str(library / "helper.py"), manifest["sources"])
             engine = Execute(output=lambda value: None)
             lines = load(artifact, engine)
             results = []
