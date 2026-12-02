@@ -8,6 +8,8 @@ At a call, its kernel delegates the body to the adapter for that body's language
 For example, a def-lang program can define a phrase with a Rust body:
 
 ```def
+use rust
+
 rust A0 plus A1
     A0 + A1
 ```
@@ -34,10 +36,18 @@ Each adapter implements a small lifecycle:
 3. **Convert** its result or error back to a def-lang value or error.
 4. **Release** compiled resources when the program ends or reloads the definition.
 
-The adapter declares its language name, compiler/runtime requirements, supported
-value types, and supported host operations. It can reject unsupported features
-clearly. Adding `language rust` adds a body adapter; it does not add another
-def-lang parser, phrase matcher, or kernel.
+Adapter implementations are opt-in library plugins, not kernel builtins. A language
+entry names its adapter explicitly with a relative module path and class, such as
+`adapter adapter.py:RustBodyAdapter`. The kernel loads that module relative to the
+file containing the language entry and registers it for that language. The
+`language/rust` library in `deflang-lib` uses this mechanism; the kernel contains
+only the shared protocol and loader. Builds track adapter modules as source inputs.
+
+The library declares the adapter's language name, while the adapter reports its
+compiler/runtime requirements, supported value types, and supported host
+operations. It can reject unsupported features clearly. Importing a language
+library adds an adapter; it does not add another def-lang parser, phrase matcher,
+or kernel.
 
 ## Shared body contract
 
@@ -171,26 +181,25 @@ its serializable artifact records and adapter versions alongside generated
 files in `NAME.defbuild.modules/`. A compiler must account for every definition
 it receives, so a compiled body cannot silently fall back to interpretation.
 
-This is groundwork, not a native executable yet: the Rust body adapter is the
-only non-Python adapter, and there is no compiled def-lang kernel. The existing
-`compile` command still saves the kernel snapshot and recorded lines. A
-standalone native executable needs the shared IR lowered to a native kernel,
-plus adapters for any non-Python bodies in the program.
+This is groundwork, not a native executable yet: Rust is an optional body adapter
+provided by the `language/rust` library in `deflang-lib`, and there is no compiled
+def-lang kernel. The existing `compile` command still saves the kernel snapshot
+and recorded lines. A standalone native executable needs the shared IR lowered
+to a native kernel, plus adapters for any non-Python bodies in the program.
 
-The first Rust body adapter is now a prototype in this repository. With `rustc`
-installed, `def-lang compile` builds Rust definitions together into an optimized
-shared library and the current kernel calls them in-process. The Rust body
-contract supports none, booleans, signed 64-bit integers, finite numbers, text,
-bytes, nested lists and text-keyed tables, `Code`, and `Line`. Rust bodies can call
-def-lang phrases and lines, read current file, program, and definition metadata,
-read and write variables and the answer, and send output through `BodyHost`
-callbacks. An interpreter run compiles each Rust definition once on its first
-call. This adapter validates native body calls and the value ABI, but the
-application still runs the Python kernel.
+The Rust body adapter is provided by the `language/rust` library in `deflang-lib`.
+With `rustc` installed, `def-lang compile` builds Rust definitions together into
+an optimized shared library and the current kernel calls them in-process. The
+Rust body contract supports none, booleans, signed 64-bit integers, finite
+numbers, text, bytes, nested lists and text-keyed tables, `Code`, and `Line`.
+Rust bodies can call def-lang phrases and lines, read current file, program, and
+definition metadata, read and write variables, the answer, and active hook cycle
+state, and send output through `BodyHost` callbacks. An interpreter run compiles
+each Rust definition once on its first call. This adapter validates native body
+calls and the value ABI, but the application still runs the Python kernel.
 
 ```def
-language rust
-    editor rust
+use rust
 
 rust A0 plus A1
     Ok(Value::Int(A0.as_int()? + A1.as_int()?))

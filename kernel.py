@@ -54,7 +54,7 @@ DEFINITION_CYCLES = ("call", "body", "line", "scope")
 
 # the fields each kind may have (`does in LANGUAGE`, `hook ...` and `replaces` are every kind's)
 FIELDS = {
-    "language": {"does", "editor", "hook", "replaces"},
+    "language": {"does", "editor", "hook", "replaces", "adapter"},
     "flag": {"does", "words", "hook", "replaces"},
     "modifier": {"does", "hook", "replaces"},
     "statement": {"does", "words", "hook", "replaces", "reading"},

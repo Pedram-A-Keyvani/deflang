@@ -19,6 +19,15 @@ from deflang.ir import (
 from deflang.tree import Call as PythonCall, Literal as PythonLiteral
 from deflang.values import Code, Line
 
+RUST_LIBRARY = Path(__file__).resolve().parents[2] / "deflang-lib" / "language" / "rust"
+
+
+def install_rust_library(folder):
+    target = Path(folder) / "libraries" / "rust"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(RUST_LIBRARY, target)
+    return target
+
 
 class IRPhraseIndexTests(unittest.TestCase):
     def make_ir(self):
@@ -226,13 +235,14 @@ class IRPhraseIndexTests(unittest.TestCase):
             "python report words",
         )
 
-    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")
+    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")) and RUST_LIBRARY.is_dir(),
+                         "rustc or the deflang-lib Rust adapter is not available")
     def test_aot_rust_body_runs_in_process_from_build(self):
         with tempfile.TemporaryDirectory() as folder:
+            rust_library = install_rust_library(folder)
             program = Path(folder) / "main.def"
             program.write_text(
-                "language rust\n"
-                "    editor rust\n"
+                "use rust\n"
                 "rust A0 plus A1\n"
                 "    Ok(Value::Int(A0.as_int()? + A1.as_int()?))\n"
                 "rust A0 echo\n"
@@ -272,6 +282,10 @@ class IRPhraseIndexTests(unittest.TestCase):
                 encoding="utf-8",
             )
             artifact = compile_program(str(program))
+            self.assertTrue(fresh(artifact))
+            manifest = json.loads(manifest_for(artifact).read_text(encoding="utf-8"))
+            self.assertIn(str(rust_library / "adapter.py"), manifest["sources"])
+            self.assertIn(str(rust_library / "main.def"), manifest["sources"])
             printed = []
             engine = Execute(output=printed.append)
             lines = load(artifact, engine)
@@ -290,10 +304,22 @@ class IRPhraseIndexTests(unittest.TestCase):
             self.assertEqual(engine.call(store, [[1, {"two": [3]}]], "store collection"),
                              [1, {"two": [3]}])
             self.assertEqual(printed, ["from Rust"])
+            (rust_library / "adapter.py").write_text(
+                (rust_library / "adapter.py").read_text(encoding="utf-8") + "\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(fresh(artifact))
 
-    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")
+    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")) and RUST_LIBRARY.is_dir(),
+                         "rustc or the deflang-lib Rust adapter is not available")
     def test_interpreter_prepares_rust_body_once_and_reuses_it(self):
         engine = Execute(output=lambda value: None)
+        self.assertNotIn("rust", engine.body_adapters)
+        with tempfile.TemporaryDirectory() as folder:
+            install_rust_library(folder)
+            engine.program_dir = Path(folder)
+            engine.run("use rust")
+        self.assertIn("rust", engine.body_adapters)
         definition = Definition(source="rust A0 squared", language="rust")
         definition.add_patterns("A0 squared", "A")
         definition.add_line("Ok(Value::Int(A0.as_int()? * A0.as_int()?))", "A")
@@ -304,6 +330,35 @@ class IRPhraseIndexTests(unittest.TestCase):
         self.assertEqual(engine.call(definition, [7], "7 squared"), 49)
         self.assertIs(engine._prepared_bodies[id(definition)], cached)
         engine.clear_prepared_bodies()
+
+    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")) and RUST_LIBRARY.is_dir(),
+                         "rustc or the deflang-lib Rust adapter is not available")
+    def test_rust_body_can_read_and_update_active_hook_cycle_state(self):
+        engine = Execute(output=lambda value: None)
+        with tempfile.TemporaryDirectory() as folder:
+            install_rust_library(folder)
+            engine.program_dir = Path(folder)
+            engine.run("use rust")
+        owner = Definition(source="python owner", language="python")
+        unused = Definition(source="python unused error hook", language="python")
+        owner.hooks.append(Hook("call", "error", unused, "test-owner"))
+        body = Definition(source="rust inspect cycle", language="rust")
+        body.add_line(
+            'let cycle = host.cycle()?.ok_or("there is no active cycle")?;\n'
+            'host.set_cycle_state("marker", &Value::Text("ready".to_owned()))?;\n'
+            'let marker = host.cycle_state("marker")?;\n'
+            'Ok(Value::List(vec![cycle, marker]))',
+            "A",
+        )
+
+        with engine.cycle("call", definition=owner) as cycle:
+            cycle["owner"] = "test-owner"
+            info, marker = engine.call(body, [], "inspect cycle")
+
+        self.assertEqual(info["name"], "call")
+        self.assertEqual(info["phase"], "body")
+        self.assertEqual(info["owner"], "test-owner")
+        self.assertEqual(marker, "ready")
 
 
 if __name__ == "__main__":

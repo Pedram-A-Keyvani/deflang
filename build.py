@@ -94,6 +94,7 @@ def compile_program(name: str, output: Optional[str] = None) -> Path:
     }
     sources = {str(file): file.stat().st_mtime_ns}
     sources.update({str(path): path.stat().st_mtime_ns for path in execute._file_times})
+    sources.update({str(path): path.stat().st_mtime_ns for path in execute._adapter_file_times})
 
     target.parent.mkdir(parents=True, exist_ok=True)
     ir_target = ir_artifact_for(target)
@@ -145,6 +146,13 @@ def load(artifact: Path, execute: Execute) -> List[Tuple]:
         data = pickle.load(stream)
     if data.get("format") != FORMAT:
         raise DefException(f"{artifact} is a build of another def-lang version")
+    # Adapter implementations belong to the libraries that declare them. Restore
+    # those registrations from the language entries before validating adapter versions.
+    for language, entry in data.get("entries", {}).get("language", {}).items():
+        declaration = entry.fields.get("adapter")
+        if declaration is not None:
+            base = Path(entry.file).parent if entry.file is not None else Path(data["program"]).parent
+            execute._load_body_adapter(language, declaration, base)
     recorded_versions = data.get("adapter_versions", {})
     for language, version in recorded_versions.items():
         adapter = execute.body_adapters.get(language)

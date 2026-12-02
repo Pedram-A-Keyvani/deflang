@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from deflang import kernel as kernels
-from deflang.adapters import BodyAdapter, PythonBodyAdapter
+from deflang.adapters import BodyAdapter, PythonBodyAdapter, load_body_adapter
 from deflang.body_host import BodyHost, to_host_value
 from deflang.definition import SLOT_REGEX, Definition, Hook
 from deflang.exception import DefException
@@ -24,7 +24,6 @@ from deflang.tree import Parser
 from deflang.kernel import DEFAULT_COMMENT, DEFAULT_INDENT, new_place
 from deflang.language import Language, ObservedDict, ObservedList
 from deflang.values import Variables, as_text
-from deflang.rust_adapter import RustBodyAdapter
 
 _USE = re.compile(r"use\s+(.+)")
 _USE_FROM = re.compile(r"(.+?)\s+from\s+(\S+)")  # use visits, total as t from counter
@@ -56,8 +55,9 @@ class Execute:
         # the code inside a definition. Python is the reference adapter.
         self.body_adapters: dict[str, BodyAdapter] = {
             "python": PythonBodyAdapter(),
-            "rust": RustBodyAdapter(),
         }
+        self._body_adapter_modules: dict[str, tuple] = {}
+        self._adapter_file_times: dict[Path, int] = {}
         self._prepared_bodies: dict[int, tuple] = {}
         self._body_artifacts: dict[int, object] = {}
         # lines a def runs (run_lines) have the indent and comment marker of the file the
@@ -134,6 +134,28 @@ class Execute:
             if definition.language == language:
                 self.release_body(definition)
         self.body_adapters[language] = adapter
+
+    def _load_body_adapter(self, language: str, declaration: str, relative_to: Path):
+        """Load the adapter explicitly named by a language entry."""
+        _, adapter, module, module_path = load_body_adapter(language, declaration, relative_to)
+        old = self._body_adapter_modules.get(language)
+        if old is not None:
+            if old[0] == module_path:
+                return
+            raise DefException(
+                f"language {language!r} already has an adapter from {old[0]}; "
+                f"cannot also load {module_path}"
+            )
+        try:
+            self.register_body_adapter(language, adapter)
+        except Exception:
+            import sys
+            sys.modules.pop(module.__name__, None)
+            raise
+        self._body_adapter_modules[language] = (module_path, adapter, module)
+        self._adapter_file_times[module_path] = module_path.stat().st_mtime_ns
+        for source in module_path.parent.rglob("*.py"):
+            self._adapter_file_times[source] = source.stat().st_mtime_ns
 
     def compile_body_adapters(self, output_dir: Path):
         """Compile body groups for adapters that provide a native compiler.
@@ -459,6 +481,9 @@ class Execute:
             for hook in self._definition_hooks(entry):
                 if not any(old is hook for old in entry.does.hooks):
                     entry.does.hooks.append(hook)
+        if entry.kind == "language" and "adapter" in entry.fields:
+            base = entry.file.parent if entry.file is not None else self.program_dir or Path.cwd()
+            self._load_body_adapter(entry.name, entry.fields["adapter"], base)
 
     @staticmethod
     def _definition_hooks(entry) -> list:
