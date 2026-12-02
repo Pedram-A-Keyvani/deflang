@@ -24,6 +24,7 @@ from deflang.tree import Parser
 from deflang.kernel import DEFAULT_COMMENT, DEFAULT_INDENT, new_place
 from deflang.language import Language, ObservedDict, ObservedList
 from deflang.values import Variables, as_text
+from deflang.rust_adapter import RustBodyAdapter
 
 _USE = re.compile(r"use\s+(.+)")
 _USE_FROM = re.compile(r"(.+?)\s+from\s+(\S+)")  # use visits, total as t from counter
@@ -53,7 +54,10 @@ class Execute:
         self.kernel["aliases"] = ObservedDict(on_change=self._language.changed)
         # The kernel owns def-lang semantics; body adapters only prepare and run
         # the code inside a definition. Python is the reference adapter.
-        self.body_adapters: dict[str, BodyAdapter] = {"python": PythonBodyAdapter()}
+        self.body_adapters: dict[str, BodyAdapter] = {
+            "python": PythonBodyAdapter(),
+            "rust": RustBodyAdapter(),
+        }
         self._prepared_bodies: dict[int, tuple] = {}
         self._body_artifacts: dict[int, object] = {}
         # lines a def runs (run_lines) have the indent and comment marker of the file the
@@ -1057,9 +1061,10 @@ class Execute:
         if adapter := self.body_adapters.get(definition.language):
             prepared = self._prepared_body(definition, adapter)
             if definition.language == "python" and isinstance(adapter, PythonBodyAdapter):
-                return adapter.call(BodyHost(self, definition, arguments), prepared, arguments)
+                return adapter.call(self, prepared, arguments)
             result = adapter.call(BodyHost(self, definition, arguments), prepared, arguments)
-            return to_host_value(result)
+            to_host_value(result)  # validate the foreign result before it enters kernel state
+            return result
         entry = self.kernel["language"].get(definition.language)
         if entry is None or entry.does is None or not entry.does.body:
             raise DefException(f"language {definition.language} has no `does`: write the Python that runs it under `does`, one level in")

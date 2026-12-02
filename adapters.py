@@ -41,9 +41,9 @@ class PythonBodyAdapter:
     def prepare(self, engine, definition):
         return definition.function()
 
-    def call(self, host, prepared, arguments: list):
+    def call(self, engine, prepared, arguments: list):
         # Python keeps its established kernel API; foreign adapters use BodyHost.
-        return prepared(host._engine, arguments)
+        return prepared(engine, arguments)
 
     def release(self, prepared) -> None:
         pass

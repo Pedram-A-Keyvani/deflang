@@ -1,11 +1,13 @@
 import copy
 import hashlib
 import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from deflang.build import compile_program, fresh, ir_artifact_for, manifest_for
+from deflang.build import compile_program, fresh, ir_artifact_for, load, manifest_for, run_lines
 from deflang.definition import Definition, Hook
 from deflang.execute import Execute
 from deflang.exception import DefException
@@ -15,7 +17,7 @@ from deflang.ir import (
     evaluate_expression, load_ir, lower_program, validate_phrase_index,
 )
 from deflang.tree import Call as PythonCall, Literal as PythonLiteral
-from deflang.values import Line
+from deflang.values import Code, Line
 
 
 class IRPhraseIndexTests(unittest.TestCase):
@@ -223,6 +225,65 @@ class IRPhraseIndexTests(unittest.TestCase):
             ir["definition_records"][statement_record["words"]]["source"],
             "python report words",
         )
+
+    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")
+    def test_aot_rust_body_runs_in_process_from_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "main.def"
+            program.write_text(
+                "language rust\n"
+                "    editor rust\n"
+                "rust A0 plus A1\n"
+                "    Ok(Value::Int(A0.as_int()? + A1.as_int()?))\n"
+                "rust A0 echo\n"
+                "    Ok(Value::Text(A0.as_text()?.to_owned()))\n"
+                "rust make code\n"
+                '    Ok(Value::Code("generated".to_owned()))\n'
+                "rust make line\n"
+                '    Ok(Value::Line("later".to_owned(), Some("/tmp/source.def".to_owned())))\n'
+                "python A0 doubled\n"
+                "    return A0 * 2\n"
+                "rust A0 through kernel\n"
+                '    host.run(&format!("{} doubled", A0.as_int()?))\n'
+                "rust A0 store value\n"
+                '    host.set_variable("stored", &A0)?;\n'
+                '    host.variable("stored")\n'
+                "rust say from rust\n"
+                '    host.say(&Value::Text("from Rust".to_owned()))?;\n'
+                "    Ok(Value::None)\n"
+                "2 plus 3\n"
+                '"hello" echo\n'
+                "make code\n"
+                "make line\n"
+                "7 through kernel\n"
+                "12 store value\n"
+                "say from rust\n",
+                encoding="utf-8",
+            )
+            artifact = compile_program(str(program))
+            printed = []
+            engine = Execute(output=printed.append)
+            lines = load(artifact, engine)
+            results = []
+            run_lines(engine, lines, output=results.append)
+            self.assertEqual(results, [
+                5, "hello", Code("generated"), Line("later", Path("/tmp/source.def")), 14, 12,
+            ])
+            self.assertEqual(printed, ["from Rust"])
+
+    @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")
+    def test_interpreter_prepares_rust_body_once_and_reuses_it(self):
+        engine = Execute(output=lambda value: None)
+        definition = Definition(source="rust A0 squared", language="rust")
+        definition.add_patterns("A0 squared", "A")
+        definition.add_line("Ok(Value::Int(A0.as_int()? * A0.as_int()?))", "A")
+        engine.definitions.append(definition)
+
+        self.assertEqual(engine.call(definition, [6], "6 squared"), 36)
+        cached = engine._prepared_bodies[id(definition)]
+        self.assertEqual(engine.call(definition, [7], "7 squared"), 49)
+        self.assertIs(engine._prepared_bodies[id(definition)], cached)
+        engine.clear_prepared_bodies()
 
 
 if __name__ == "__main__":

@@ -171,11 +171,29 @@ its serializable artifact records and adapter versions alongside generated
 files in `NAME.defbuild.modules/`. A compiler must account for every definition
 it receives, so a compiled body cannot silently fall back to interpretation.
 
-This is groundwork, not native output yet: there is no Rust, C#, Go, JavaScript,
-or machine-code adapter in this repository, and the existing `compile` command
-still saves the def-lang kernel snapshot and recorded lines. `--backend` and a
-standalone native executable should be added only after the shared host/value
-contract and one real adapter establish what the ABI needs to support.
+This is groundwork, not a native executable yet: the Rust body adapter is the
+only non-Python adapter, and there is no compiled def-lang kernel. The existing
+`compile` command still saves the kernel snapshot and recorded lines. A
+standalone native executable needs the shared IR lowered to a native kernel,
+plus adapters for any non-Python bodies in the program.
+
+The first Rust body adapter is now a prototype in this repository. With `rustc`
+installed, `def-lang compile` builds Rust definitions together into an optimized
+shared library and the current kernel calls them in-process. The Rust body
+contract supports none, booleans, signed 64-bit integers, finite numbers, text,
+bytes, `Code`, and `Line`; lists and tables are rejected. Rust bodies can call
+def-lang phrases and lines, read and write variables and the answer, and send
+output through `BodyHost` callbacks. An interpreter run compiles each Rust
+definition once on its first call. This adapter validates native body calls and
+the value ABI, but the application still runs the Python kernel.
+
+```def
+language rust
+    editor rust
+
+rust A0 plus A1
+    Ok(Value::Int(A0.as_int()? + A1.as_int()?))
+```
 
 `def-lang compile PROGRAM` should:
 
@@ -204,6 +222,13 @@ when its adapter allows. Def-lang's call overhead should be small compared with
 the work in a body. Measure adapter startup, body compilation, native call cost,
 argument conversion, callbacks, JIT warmup, and body execution separately.
 
+An initial local microbenchmark after warm-up shows why body size matters.
+Through `Execute.call`, a two-integer addition took about 2.8 μs in Python and
+9.7 μs in the Rust adapter. A body that summed 10,000 integers in a loop took
+about 304 μs in Python and 13.5 μs in Rust. These are single-machine prototype
+measurements, not performance guarantees. The FFI boundary costs more for tiny
+calls, while work kept inside the native body can be substantially faster.
+
 The goal is native execution for the whole statically compiled application when
 the selected language adapters support it. If a body uses a JIT or an embedded
 runtime, its startup and warmup costs are measured and reported. Frequent calls
@@ -217,8 +242,8 @@ developers should put meaningful work in each body.
    C ABI still needs a real adapter to validate it.
 2. Refactor Python execution behind the adapter lifecycle without changing its
    semantics; this becomes the reference adapter.
-3. Add one native body adapter, starting with Rust, and measure body calls and
-   callbacks while the existing kernel remains the host.
+3. Extend and measure the Rust body adapter's value and host-call costs while
+   the existing kernel remains the host.
 4. Complete the serializable def-lang IR and check its behavior against the
    Python kernel for phrase ranking, modifiers, statements, hooks, scopes,
    errors, and dynamic definitions. The current snapshot and phrase index are

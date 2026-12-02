@@ -50,6 +50,8 @@ def to_host_value(value):
 
 def from_host_value(value):
     """Convert a portable adapter value back into a def-lang value."""
+    if isinstance(value, (Code, Line)):
+        return value
     if isinstance(value, HostCode):
         return Code(value.text)
     if isinstance(value, HostLine):
