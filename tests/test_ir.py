@@ -241,6 +241,8 @@ class IRPhraseIndexTests(unittest.TestCase):
                 '    Ok(Value::Code("generated".to_owned()))\n'
                 "rust make line\n"
                 '    Ok(Value::Line("later".to_owned(), Some("/tmp/source.def".to_owned())))\n'
+                "rust host metadata\n"
+                '    Ok(Value::Text(format!("{}|{}|{}|{}", host.file()?, host.program()?, host.language()?, host.source()?)))\n'
                 "python A0 doubled\n"
                 "    return A0 * 2\n"
                 "rust A0 through kernel\n"
@@ -255,6 +257,7 @@ class IRPhraseIndexTests(unittest.TestCase):
                 '"hello" echo\n'
                 "make code\n"
                 "make line\n"
+                "host metadata\n"
                 "7 through kernel\n"
                 "12 store value\n"
                 "say from rust\n",
@@ -266,9 +269,11 @@ class IRPhraseIndexTests(unittest.TestCase):
             lines = load(artifact, engine)
             results = []
             run_lines(engine, lines, output=results.append)
-            self.assertEqual(results, [
-                5, "hello", Code("generated"), Line("later", Path("/tmp/source.def")), 14, 12,
+            self.assertEqual(results[:4], [
+                5, "hello", Code("generated"), Line("later", Path("/tmp/source.def")),
             ])
+            self.assertEqual(results[4], f"|{folder}|rust|host metadata")
+            self.assertEqual(results[5:], [14, 12])
             self.assertEqual(printed, ["from Rust"])
 
     @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")

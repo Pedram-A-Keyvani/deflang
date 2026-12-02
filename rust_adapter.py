@@ -23,7 +23,9 @@ from deflang.body_host import HostCode, HostLine
 from deflang.values import Code, Line
 
 _NONE, _BOOL, _INT, _FLOAT, _TEXT, _BYTES, _CODE, _LINE, _ERROR = range(9)
-_HOST_RUN, _HOST_RUN_LINES, _HOST_GET_VAR, _HOST_SET_VAR, _HOST_SAY, _HOST_GET_ANSWER, _HOST_SET_ANSWER = range(7)
+(_HOST_RUN, _HOST_RUN_LINES, _HOST_GET_VAR, _HOST_SET_VAR, _HOST_SAY,
+ _HOST_GET_ANSWER, _HOST_SET_ANSWER, _HOST_GET_FILE, _HOST_GET_PROGRAM,
+ _HOST_GET_LANGUAGE, _HOST_GET_SOURCE) = range(11)
 
 
 class _Payload(ctypes.Union):
@@ -115,6 +117,10 @@ const HOST_SET_VAR: u32 = 3;
 const HOST_SAY: u32 = 4;
 const HOST_GET_ANSWER: u32 = 5;
 const HOST_SET_ANSWER: u32 = 6;
+const HOST_GET_FILE: u32 = 7;
+const HOST_GET_PROGRAM: u32 = 8;
+const HOST_GET_LANGUAGE: u32 = 9;
+const HOST_GET_SOURCE: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -242,6 +248,10 @@ impl Host<'_> {
     pub fn set_answer(&self, value: &Value) -> Result<(), String> {
         self.invoke(HOST_SET_ANSWER, None, Some(value)).map(|_| ())
     }
+    pub fn file(&self) -> Result<String, String> { self.invoke(HOST_GET_FILE, None, None)?.as_text().map(str::to_owned) }
+    pub fn program(&self) -> Result<String, String> { self.invoke(HOST_GET_PROGRAM, None, None)?.as_text().map(str::to_owned) }
+    pub fn language(&self) -> Result<String, String> { self.invoke(HOST_GET_LANGUAGE, None, None)?.as_text().map(str::to_owned) }
+    pub fn source(&self) -> Result<String, String> { self.invoke(HOST_GET_SOURCE, None, None)?.as_text().map(str::to_owned) }
 }
 
 unsafe fn read_bytes(pointer: *const u8, length: usize) -> Result<Vec<u8>, String> {
@@ -557,6 +567,14 @@ class RustBodyAdapter:
             elif operation == _HOST_SET_ANSWER:
                 host.answer = value
                 result = None
+            elif operation == _HOST_GET_FILE:
+                result = host.file
+            elif operation == _HOST_GET_PROGRAM:
+                result = host.program
+            elif operation == _HOST_GET_LANGUAGE:
+                result = host.language
+            elif operation == _HOST_GET_SOURCE:
+                result = host.source
             else:
                 raise DefException(f"unknown Rust host operation {operation}")
             output_pointer[0] = self._encode(result, context.keepalive)
