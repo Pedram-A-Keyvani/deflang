@@ -243,6 +243,13 @@ class IRPhraseIndexTests(unittest.TestCase):
                 '    Ok(Value::Line("later".to_owned(), Some("/tmp/source.def".to_owned())))\n'
                 "rust host metadata\n"
                 '    Ok(Value::Text(format!("{}|{}|{}|{}", host.file()?, host.program()?, host.language()?, host.source()?)))\n'
+                "rust A0 echo value\n"
+                "    Ok(A0)\n"
+                "rust A0 store collection\n"
+                '    host.set_variable("nested", &A0)?;\n'
+                '    host.variable("nested")\n'
+                "rust make collection\n"
+                '    Ok(Value::Table(vec![("nested".to_owned(), Value::List(vec![Value::Int(3), Value::Text("three".to_owned())]))]))\n'
                 "python A0 doubled\n"
                 "    return A0 * 2\n"
                 "rust A0 through kernel\n"
@@ -258,6 +265,7 @@ class IRPhraseIndexTests(unittest.TestCase):
                 "make code\n"
                 "make line\n"
                 "host metadata\n"
+                "make collection\n"
                 "7 through kernel\n"
                 "12 store value\n"
                 "say from rust\n",
@@ -273,7 +281,14 @@ class IRPhraseIndexTests(unittest.TestCase):
                 5, "hello", Code("generated"), Line("later", Path("/tmp/source.def")),
             ])
             self.assertEqual(results[4], f"|{folder}|rust|host metadata")
-            self.assertEqual(results[5:], [14, 12])
+            self.assertEqual(results[5], {"nested": [3, "three"]})
+            self.assertEqual(results[6:], [14, 12])
+            echo = next(definition for definition in engine.definitions if definition.source == "A0 echo value")
+            self.assertEqual(engine.call(echo, [{"nested": [1, "two"]}], "echo value"),
+                             {"nested": [1, "two"]})
+            store = next(definition for definition in engine.definitions if definition.source == "A0 store collection")
+            self.assertEqual(engine.call(store, [[1, {"two": [3]}]], "store collection"),
+                             [1, {"two": [3]}])
             self.assertEqual(printed, ["from Rust"])
 
     @unittest.skipUnless(shutil.which(os.environ.get("RUSTC", "rustc")), "rustc is not installed")

@@ -181,7 +181,7 @@ The first Rust body adapter is now a prototype in this repository. With `rustc`
 installed, `def-lang compile` builds Rust definitions together into an optimized
 shared library and the current kernel calls them in-process. The Rust body
 contract supports none, booleans, signed 64-bit integers, finite numbers, text,
-bytes, `Code`, and `Line`; lists and tables are rejected. Rust bodies can call
+bytes, nested lists and text-keyed tables, `Code`, and `Line`. Rust bodies can call
 def-lang phrases and lines, read current file, program, and definition metadata,
 read and write variables and the answer, and send output through `BodyHost`
 callbacks. An interpreter run compiles each Rust definition once on its first

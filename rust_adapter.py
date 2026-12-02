@@ -22,7 +22,7 @@ from deflang.exception import DefException
 from deflang.body_host import HostCode, HostLine
 from deflang.values import Code, Line
 
-_NONE, _BOOL, _INT, _FLOAT, _TEXT, _BYTES, _CODE, _LINE, _ERROR = range(9)
+_NONE, _BOOL, _INT, _FLOAT, _TEXT, _BYTES, _CODE, _LINE, _ERROR, _LIST, _TABLE = range(11)
 (_HOST_RUN, _HOST_RUN_LINES, _HOST_GET_VAR, _HOST_SET_VAR, _HOST_SAY,
  _HOST_GET_ANSWER, _HOST_SET_ANSWER, _HOST_GET_FILE, _HOST_GET_PROGRAM,
  _HOST_GET_LANGUAGE, _HOST_GET_SOURCE) = range(11)
@@ -110,6 +110,8 @@ const BYTES: u32 = 5;
 const CODE: u32 = 6;
 const LINE: u32 = 7;
 const ERROR: u32 = 8;
+const LIST: u32 = 9;
+const TABLE: u32 = 10;
 const HOST_RUN: u32 = 0;
 const HOST_RUN_LINES: u32 = 1;
 const HOST_GET_VAR: u32 = 2;
@@ -152,6 +154,8 @@ pub enum Value {
     Code(String),
     Line(String, Option<String>),
     Error(String),
+    List(Vec<Value>),
+    Table(Vec<(String, Value)>),
 }
 
 impl Value {
@@ -190,6 +194,10 @@ impl Value {
                 if let Some(file) = file { result.aux_pointer = file.as_ptr(); result.aux_length = file.len(); }
             },
             Value::Error(value) => { result.tag = ERROR; result.payload = Payload { pointer: value.as_ptr() }; result.length = value.len(); },
+            Value::List(_) | Value::Table(_) => {
+                let message = b"nested values cannot be passed to this host call yet";
+                result.tag = ERROR; result.payload = Payload { pointer: message.as_ptr() }; result.length = message.len();
+            },
         }
         result
     }
@@ -218,11 +226,36 @@ pub struct HostApi { context: *mut c_void, call: Option<HostCallback> }
 
 pub struct Host<'a> { api: &'a HostApi }
 
+fn encode_argument(value: &Value, nested: &mut Vec<Vec<DefValue>>) -> DefValue {
+    match value {
+        Value::List(values) => {
+            let items: Vec<DefValue> = values.iter().map(|item| encode_argument(item, nested)).collect();
+            let mut result = DefValue { tag: LIST, reserved: 0, payload: Payload { integer: 0 }, length: items.len(), aux_pointer: ptr::null(), aux_length: 0 };
+            result.payload = Payload { pointer: items.as_ptr() as *const u8 };
+            nested.push(items);
+            result
+        }
+        Value::Table(entries) => {
+            let mut items = Vec::with_capacity(entries.len() * 2);
+            for (key, value) in entries {
+                items.push(DefValue { tag: TEXT, reserved: 0, payload: Payload { pointer: key.as_ptr() }, length: key.len(), aux_pointer: ptr::null(), aux_length: 0 });
+                items.push(encode_argument(value, nested));
+            }
+            let mut result = DefValue { tag: TABLE, reserved: 0, payload: Payload { integer: 0 }, length: entries.len(), aux_pointer: ptr::null(), aux_length: 0 };
+            result.payload = Payload { pointer: items.as_ptr() as *const u8 };
+            nested.push(items);
+            result
+        }
+        _ => value.borrowed(),
+    }
+}
+
 impl Host<'_> {
     fn invoke(&self, operation: u32, key: Option<&str>, value: Option<&Value>) -> Result<Value, String> {
         let callback = self.api.call.ok_or_else(|| "def-lang host callback is unavailable".to_owned())?;
         let key = key.unwrap_or("").as_bytes();
-        let borrowed = value.map(Value::borrowed);
+        let mut nested = Vec::new();
+        let borrowed = value.map(|value| encode_argument(value, &mut nested));
         let value_pointer = borrowed.as_ref().map_or(ptr::null(), |value| value as *const DefValue);
         let mut output = DefValue { tag: NONE, reserved: 0, payload: Payload { integer: 0 }, length: 0, aux_pointer: ptr::null(), aux_length: 0 };
         let status = unsafe {
@@ -277,6 +310,21 @@ unsafe fn decode(value: &DefValue) -> Result<Value, String> {
             Ok(Value::Line(text, file))
         }
         ERROR => Ok(Value::Error(String::from_utf8(read_bytes(value.payload.pointer, value.length)?).map_err(|e| e.to_string())?)),
+        LIST => {
+            if value.length > 0 && value.payload.pointer.is_null() { return Err("null list pointer in def-lang value".into()); }
+            let raw = if value.length == 0 { &[][..] } else { slice::from_raw_parts(value.payload.pointer as *const DefValue, value.length) };
+            Ok(Value::List(raw.iter().map(|item| decode(item)).collect::<Result<Vec<_>, _>>()?))
+        }
+        TABLE => {
+            if value.length > 0 && value.payload.pointer.is_null() { return Err("null table pointer in def-lang value".into()); }
+            let raw = if value.length == 0 { &[][..] } else { slice::from_raw_parts(value.payload.pointer as *const DefValue, value.length * 2) };
+            let mut entries = Vec::with_capacity(value.length);
+            for pair in raw.chunks_exact(2) {
+                let key = match decode(&pair[0])? { Value::Text(key) => key, _ => return Err("table keys must be text".into()) };
+                entries.push((key, decode(&pair[1])?));
+            }
+            Ok(Value::Table(entries))
+        }
         _ => Err(format!("unsupported def-lang value tag {}", value.tag)),
     }
 }
@@ -302,6 +350,17 @@ fn encode(value: Value) -> DefValue {
             if let Some(file) = file { let (p, n) = leak_bytes(file.into_bytes()); result.aux_pointer = p; result.aux_length = n; }
         },
         Value::Error(value) => { result.tag = ERROR; let (p, n) = leak_bytes(value.into_bytes()); result.payload = Payload { pointer: p }; result.length = n; },
+        Value::List(values) => {
+            let items: Vec<DefValue> = values.into_iter().map(encode).collect();
+            result.tag = LIST; result.length = items.len();
+            result.payload = Payload { pointer: Box::into_raw(items.into_boxed_slice()) as *const u8 };
+        },
+        Value::Table(entries) => {
+            let mut items = Vec::with_capacity(entries.len() * 2);
+            for (key, value) in entries { items.push(encode(Value::Text(key))); items.push(encode(value)); }
+            result.tag = TABLE; result.length = items.len() / 2;
+            result.payload = Payload { pointer: Box::into_raw(items.into_boxed_slice()) as *const u8 };
+        },
     }
     result
 }
@@ -311,6 +370,13 @@ unsafe fn free_bytes(pointer: *const u8, length: usize) {
         let slice = ptr::slice_from_raw_parts_mut(pointer as *mut u8, length);
         drop(Box::from_raw(slice));
     }
+}
+
+unsafe fn free_values(pointer: *const u8, length: usize) {
+    if pointer.is_null() { return; }
+    let values = ptr::slice_from_raw_parts_mut(pointer as *mut DefValue, length);
+    for value in &mut *values { deflang_free_value(value); }
+    drop(Box::from_raw(values));
 }
 
 '''
@@ -365,6 +431,8 @@ pub unsafe extern "C" fn deflang_free_value(value: *mut DefValue) {
             free_bytes(value.payload.pointer, value.length);
             free_bytes(value.aux_pointer, value.aux_length);
         },
+        LIST => free_values(value.payload.pointer, value.length),
+        TABLE => free_values(value.payload.pointer, value.length * 2),
         _ => {},
     }
     *value = DefValue { tag: NONE, reserved: 0, payload: Payload { integer: 0 }, length: 0, aux_pointer: ptr::null(), aux_length: 0 };
@@ -523,6 +591,21 @@ class RustBodyAdapter:
             result.tag, result.payload.pointer, result.length = _TEXT, self._owned_bytes(encoded, keepalive), len(encoded)
         elif type(value) is bytes:
             result.tag, result.payload.pointer, result.length = _BYTES, self._owned_bytes(value, keepalive), len(value)
+        elif isinstance(value, (list, tuple)):
+            raw_items = (_CValue * max(len(value), 1))()
+            for index, item in enumerate(value):
+                raw_items[index] = self._encode(item, keepalive)
+            keepalive.append(raw_items)
+            result.tag, result.payload.pointer, result.length = _LIST, ctypes.cast(raw_items, ctypes.c_void_p).value, len(value)
+        elif isinstance(value, dict):
+            raw_items = (_CValue * max(len(value) * 2, 1))()
+            for index, (key, item) in enumerate(value.items()):
+                if type(key) is not str:
+                    raise DefException("Rust body tables must have text keys")
+                raw_items[index * 2] = self._encode(key, keepalive)
+                raw_items[index * 2 + 1] = self._encode(item, keepalive)
+            keepalive.append(raw_items)
+            result.tag, result.payload.pointer, result.length = _TABLE, ctypes.cast(raw_items, ctypes.c_void_p).value, len(value)
         else:
             raise DefException(f"Rust bodies do not support {type(value).__name__} arguments yet")
         return result
@@ -604,6 +687,22 @@ class RustBodyAdapter:
             if not math.isfinite(value.payload.number):
                 raise DefException("Rust body returned a non-finite number")
             return value.payload.number
+        if value.tag == _LIST:
+            if value.length and not value.payload.pointer:
+                raise DefException("Rust body returned a list with a null pointer")
+            items = ctypes.cast(value.payload.pointer, ctypes.POINTER(_CValue))
+            return [RustBodyAdapter._decode(items[index]) for index in range(value.length)]
+        if value.tag == _TABLE:
+            if value.length and not value.payload.pointer:
+                raise DefException("Rust body returned a table with a null pointer")
+            items = ctypes.cast(value.payload.pointer, ctypes.POINTER(_CValue))
+            result = {}
+            for index in range(value.length):
+                key = RustBodyAdapter._decode(items[index * 2])
+                if type(key) is not str:
+                    raise DefException("Rust body returned a table with a non-text key")
+                result[key] = RustBodyAdapter._decode(items[index * 2 + 1])
+            return result
         raw = ctypes.string_at(value.payload.pointer, value.length) if value.length else b""
         if value.tag == _TEXT:
             return raw.decode("utf-8")
