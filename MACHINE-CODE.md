@@ -124,8 +124,9 @@ Each stage ends with a check that decides whether the next one starts.
 1. **Benchmarks and differential test.** A runner that executes a program in the
    reference kernel and compiled, and requires the same values, output, and error
    messages.
-2. **Native interface.** Specify the C ABI and prove it with the same small test
-   bodies in Rust and Go, including host calls from several threads and
+2. **Native interface.** Specify the C ABI
+   ([NATIVE-INTERFACE.md](NATIVE-INTERFACE.md)) and prove it with the same small
+   test bodies in Rust and Go, including host calls from several threads and
    goroutines. Two unlike languages come first so the interface does not take the
    shape of one.
 3. **Body trees in the IR.** The frontend lowers `def` bodies. A small IR

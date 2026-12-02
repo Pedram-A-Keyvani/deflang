@@ -71,10 +71,10 @@ as def-lang errors.
 The surface is versioned (`HOST_VERSION`, listed in [ADAPTERS.md](ADAPTERS.md)).
 This Python-kernel host surface is a first contract, not yet a stable C ABI. A
 native adapter can initially use a thin in-process bridge around these
-operations. Before shipping standalone native applications, freeze a versioned
-C-compatible value layout and callback table, define string/byte ownership and
-error buffers, and measure callback cost. Batch argument and variable
-transfers; keep loops and data-heavy work inside the body. This avoids paying a
+operations. [NATIVE-INTERFACE.md](NATIVE-INTERFACE.md) proposes that boundary.
+Before shipping standalone native applications, freeze a versioned C-compatible
+value layout and callback table, define string/byte ownership and error buffers,
+and measure callback cost. Batch argument and variable transfers; keep loops and data-heavy work inside the body. This avoids paying a
 foreign call for every item while preserving callbacks for phrases and hooks.
 
 Each adapter must expose both its usual runtime path and, where possible, a path
@@ -88,6 +88,11 @@ inside the body language. “Any language” is an open adapter interface, not a
 promise that every language can be ahead-of-time compiled with identical costs.
 
 ## Native application output
+
+The target is a native executable in which any body language keeps what it offers,
+such as concurrency. [MACHINE-CODE.md](MACHINE-CODE.md) is the design and its
+stages; [NATIVE-INTERFACE.md](NATIVE-INTERFACE.md) is the proposed interface
+between the native runtime and compiled bodies. Neither is implemented.
 
 There are two distinct milestones. A native body adapter can compile selected
 definition bodies to machine code while the current Python kernel still handles
@@ -160,9 +165,9 @@ builds must preserve those semantics through one of these explicit paths:
 - require an explicit dynamic-runtime mode for the affected feature.
 
 There should be no silent switch to an interpreter (`def-lang run` says when it
-ignores a stale build). A build should say which
-features use AOT code, JIT code, or a runtime, and compilation should fail if the
-selected profile forbids a required mode.
+ignores a stale build). A build should say which features use AOT code, JIT code,
+or a runtime, and compilation should fail if the selected profile forbids a
+required mode.
 
 Python needs a deliberate policy. Arbitrary Python cannot be guaranteed to
 compile ahead of time to equivalent native machine code. The Python adapter can
@@ -219,9 +224,9 @@ rust A0 plus A1
 4. Link body implementations with the def-lang runtime and store target, adapter
    and ABI versions, dependencies, dynamic-feature modes, and source locations.
 
-At runtime, the same def-lang kernel loads the artifact. It dispatches each call
-to the adapter named by that definition. It does not select a different kernel
-for Rust or JavaScript. Definitions made or reloaded at runtime go through the
+Today, at runtime, the same def-lang kernel loads the artifact. It dispatches each
+call to the adapter named by that definition. It does not select a different
+kernel for Rust or JavaScript. Definitions made or reloaded at runtime go through the
 same adapter preparation path.
 
 The current Python `compile` command is only a saved kernel snapshot; it replays
@@ -251,20 +256,24 @@ developers should put meaningful work in each body.
 
 ## Rollout
 
-1. Specify the body host context and value/error contract from existing Python
-   body behavior. `BodyHost` is the first implementation of this boundary; its
-   C ABI still needs a real adapter to validate it.
-2. Refactor Python execution behind the adapter lifecycle without changing its
-   semantics; this becomes the reference adapter.
-3. Extend and measure the Rust body adapter's value and host-call costs while
-   the existing kernel remains the host.
-4. Complete the serializable def-lang IR and check its behavior against the
-   Python kernel for phrase ranking, modifiers, statements, hooks, scopes,
-   errors, and dynamic definitions. The current snapshot and phrase index are
-   the first slice of this work.
-5. Lower that same IR into one native def-lang runtime. This is the step that
-   removes Python from a fully native executable; it is shared by all body
-   languages.
-6. Add C#, Go, JavaScript, and other adapters as their toolchains or runtimes
-   permit. Each adapter uses the shared call/value contract and reports whether
-   it provides AOT, JIT, or runtime execution.
+Done, with the Python kernel as the host:
+
+- Python execution is behind the adapter lifecycle, as the reference adapter.
+- `BodyHost` is the versioned host interface (version 1) for other adapters.
+- The Rust adapter in deflang-lib compiles bodies ahead of time and calls them in
+  process. Builds record how each body runs and are refused when stale.
+- `compile` writes an IR snapshot and phrase index, which nothing executes yet.
+- A differential test and benchmarks in deflang-sample compare interpreted and
+  compiled runs.
+
+Ahead, as staged in [MACHINE-CODE.md](MACHINE-CODE.md):
+
+1. A native body interface (version 2), proven with Rust and Go.
+2. `def` bodies as trees in the IR.
+3. A first executable that runs a numeric loop without Python.
+4. Kernel behavior in the native runtime, with concurrency.
+5. Native library words, then behavior added while a program runs.
+
+The Python kernel remains the reference for behavior. Other languages join as
+backends of the native interface and state whether they produce machine code ahead
+of time, need a JIT, or need an interpreter.
