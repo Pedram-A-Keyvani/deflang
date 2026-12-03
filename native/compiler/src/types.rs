@@ -1,0 +1,208 @@
+//! Which kinds of value each part of a program can have, worked out before any
+//! code is written. A def is compiled once for each combination of argument kinds
+//! it is called with. Where only one kind is possible, the code keeps the value in
+//! a register without its tag and checks nothing.
+
+use std::collections::HashMap;
+
+use crate::input::{Expression, Function, Program};
+
+/// A set of kinds: bit n is the value tag n.
+pub type Kinds = u8;
+
+pub const NONE: Kinds = 1 << 0;
+pub const BOOL: Kinds = 1 << 1;
+pub const INT: Kinds = 1 << 2;
+pub const FLOAT: Kinds = 1 << 3;
+pub const TEXT: Kinds = 1 << 4;
+pub const RANGE: Kinds = 1 << 5;
+
+/// The one tag of a set that has one kind.
+pub fn only(kinds: Kinds) -> Option<i64> {
+    (kinds.count_ones() == 1).then(|| kinds.trailing_zeros() as i64)
+}
+
+/// The kinds an operation gives (numbered as the runtime numbers them).
+pub fn operation(operation: u64, a: Kinds, b: Kinds) -> Kinds {
+    if a == 0 || b == 0 {
+        return 0; // it is never reached
+    }
+    match operation {
+        // add, sub, mul: whole numbers stay whole; a whole float is taken as a
+        // whole number first, so anything else can give either
+        0..=2 if (a | b) & !(INT | BOOL) == 0 => INT,
+        0..=3 => INT | FLOAT,
+        4..=8 => BOOL,
+        _ => RANGE,
+    }
+}
+
+/// A def's value after another line: the line's value if it has one.
+pub fn after(result: Kinds, line: Kinds) -> Kinds {
+    if line & NONE == 0 {
+        line
+    } else {
+        result | (line & !NONE)
+    }
+}
+
+/// One function compiled for one combination of argument kinds.
+#[derive(Clone)]
+pub struct Instance {
+    pub function: usize,
+    pub parameters: Vec<Kinds>,
+    pub variables: Vec<Kinds>,
+    pub result: Kinds,
+}
+
+pub struct Types {
+    pub instances: Vec<Instance>,
+    pub main: Vec<Kinds>, // the variables of the program's lines
+    index: HashMap<(usize, Vec<Kinds>), usize>,
+}
+
+/// Combinations beyond this mean the program is not one to specialize like this.
+const MOST: usize = 2000;
+
+impl Types {
+    pub fn instance(&self, function: usize, parameters: &[Kinds]) -> Option<usize> {
+        self.index.get(&(function, parameters.to_vec())).copied()
+    }
+
+    /// Whether some def can call itself, directly or through others.
+    pub fn recursive(&self, program: &Program) -> bool {
+        fn calls(expression: &Expression, found: &mut Vec<usize>) {
+            match expression {
+                Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => {}
+                Expression::Say(a) | Expression::Set(_, a) => calls(a, found),
+                Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => {
+                    calls(a, found);
+                    calls(b, found);
+                }
+                Expression::If(a, b, c) => {
+                    calls(a, found);
+                    calls(b, found);
+                    calls(c, found);
+                }
+                Expression::Call(function, _, arguments) => {
+                    found.push(*function);
+                    arguments.iter().for_each(|argument| calls(argument, found));
+                }
+            }
+        }
+        let graph: Vec<Vec<usize>> = program
+            .functions
+            .iter()
+            .map(|function| {
+                let mut found = Vec::new();
+                function.lines.iter().for_each(|line| calls(line, &mut found));
+                found
+            })
+            .collect();
+        // take away what calls nothing that is left: what stays is in a cycle
+        let mut left: Vec<bool> = vec![true; graph.len()];
+        loop {
+            let done: Vec<usize> = (0..graph.len()).filter(|n| left[*n] && graph[*n].iter().all(|called| !left[*called])).collect();
+            if done.is_empty() {
+                return left.contains(&true);
+            }
+            done.into_iter().for_each(|n| left[n] = false);
+        }
+    }
+
+    pub fn infer(program: &Program) -> Result<Types, String> {
+        let mut types = Types { instances: Vec::new(), main: vec![0; program.main.variables], index: HashMap::new() };
+        // kinds only grow, so going round until nothing does ends
+        loop {
+            let mut changed = false;
+            let mut main = std::mem::take(&mut types.main);
+            types.lines(program, &program.main, &mut main, &mut changed)?;
+            types.main = main;
+            let mut number = 0;
+            while number < types.instances.len() {
+                let mut instance = types.instances[number].clone();
+                let body = &program.functions[instance.function];
+                let result = types.lines(program, body, &mut instance.variables, &mut changed)?;
+                changed |= result | instance.result != types.instances[number].result;
+                types.instances[number].result |= result;
+                types.instances[number].variables = instance.variables;
+                number += 1;
+            }
+            if !changed {
+                return Ok(types);
+            }
+        }
+    }
+
+    fn lines(&mut self, program: &Program, body: &Function, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
+        let mut result = NONE;
+        for line in &body.lines {
+            let kinds = self.expression(program, line, variables, changed)?;
+            result = after(result, kinds);
+        }
+        Ok(result)
+    }
+
+    fn set(variables: &mut [Kinds], number: usize, kinds: Kinds, changed: &mut bool) -> Result<(), String> {
+        let variable = variables.get_mut(number).ok_or("no such variable")?;
+        *changed |= *variable | kinds != *variable;
+        *variable |= kinds;
+        Ok(())
+    }
+
+    fn expression(&mut self, program: &Program, expression: &Expression, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
+        let mut of = |types: &mut Types, expression: &Expression, variables: &mut [Kinds]| types.expression(program, expression, variables, changed);
+        Ok(match expression {
+            Expression::None => NONE,
+            Expression::Bool(_) => BOOL,
+            Expression::Int(_) => INT,
+            Expression::Float(_) => FLOAT,
+            Expression::Text(_) => TEXT,
+            Expression::Variable(number) => *variables.get(*number).ok_or("no such variable")?,
+            Expression::Say(value) => {
+                of(self, value, variables)?;
+                NONE
+            }
+            Expression::Set(number, value) => {
+                let kinds = of(self, value, variables)?;
+                Self::set(variables, *number, kinds, changed)?;
+                NONE
+            }
+            Expression::Operate(which, _, a, b) => {
+                let a = of(self, a, variables)?;
+                let b = of(self, b, variables)?;
+                operation(*which, a, b)
+            }
+            Expression::If(condition, then, otherwise) => {
+                of(self, condition, variables)?;
+                of(self, then, variables)? | of(self, otherwise, variables)?
+            }
+            Expression::Each(_, number, items, step) => {
+                of(self, items, variables)?;
+                Self::set(variables, *number, INT, changed)?;
+                self.expression(program, step, variables, changed)?;
+                NONE
+            }
+            Expression::Call(function, _, arguments) => {
+                let parameters = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;
+                let key = (*function, parameters);
+                let number = match self.index.get(&key) {
+                    Some(number) => *number,
+                    None => {
+                        let body = program.functions.get(key.0).ok_or("no such function")?;
+                        if key.1.len() != body.parameters || self.instances.len() == MOST {
+                            return Err("the calls do not fit their functions, or take too many kinds of values".into());
+                        }
+                        let mut kinds = key.1.clone();
+                        kinds.resize(body.variables, 0);
+                        self.instances.push(Instance { function: key.0, parameters: key.1.clone(), variables: kinds, result: 0 });
+                        self.index.insert(key, self.instances.len() - 1);
+                        *changed = true;
+                        self.instances.len() - 1
+                    }
+                };
+                self.instances[number].result
+            }
+        })
+    }
+}

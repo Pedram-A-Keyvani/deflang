@@ -29,8 +29,23 @@ from deflang.values import Line, Variables
 _PLAIN_NAME = re.compile(r"[^\W\d]\w*")
 
 
-class _Unsupported(Exception):
-    """Why a body is not lowered."""
+class Unsupported(Exception):
+    """Why lines are not lowered."""
+
+
+class LineReader:
+    """Reads lines run one after another in one set of variables, as a program's lines
+    are, each with the definitions there are when it is read. Calls in its trees name
+    what `ids.get(id(definition))` gives."""
+
+    def __init__(self, execute, file, ids, value):
+        self._body = _Body.__new__(_Body)
+        self._body.execute, self._body.file, self._body.ids, self._body.value = execute, file, ids, value
+        self._body.names = set()
+
+    def read(self, line: str) -> dict:
+        """The tree of `line`. Raises Unsupported, saying why."""
+        return self._body.read(line)
 
 
 def lower_bodies(execute, definitions, ids: dict, value) -> dict:
@@ -47,7 +62,7 @@ def lower_bodies(execute, definitions, ids: dict, value) -> dict:
             continue
         try:
             record = {"lines": _Body(execute, definition, ids, value).lines()}
-        except _Unsupported as reason:
+        except Unsupported as reason:
             record = {"unsupported": reason.args[0]}
         record["language"] = meaning
         found[index] = record
@@ -72,17 +87,19 @@ def _reading(execute, file, names, acting):
 class _Body:
     def __init__(self, execute, definition, ids, value):
         if definition.hooks:
-            raise _Unsupported("it has hooks")
+            raise Unsupported("it has hooks")
         if not definition.reads_values:
-            raise _Unsupported("it keeps its arguments' words")
+            raise Unsupported("it keeps its arguments' words")
         if definition.in_place:
-            raise _Unsupported("it runs in the place of an entry")
-        self.execute, self.definition, self.ids, self.value = execute, definition, ids, value
+            raise Unsupported("it runs in the place of an entry")
+        self.execute, self.ids, self.value = execute, ids, value
+        self.file = definition.file
+        self.definition = definition
         prefix = execute._place(definition.file)["argument"]
         self.prefix = prefix
         arguments = len(definition.patterns[0].groupindex)
         if any(len(pattern.groupindex) != arguments for pattern in definition.patterns):
-            raise _Unsupported("its patterns take different numbers of arguments")
+            raise Unsupported("its patterns take different numbers of arguments")
         self.names = {f"{prefix}{number}" for number in range(arguments)}
 
     def lines(self) -> list:
@@ -92,14 +109,14 @@ class _Body:
             if not text.strip() or text.lstrip().startswith(self.definition.comment):
                 continue
             if text[0].isspace():
-                raise _Unsupported(f"line {number + 1} is nested under another: {text.strip()}")
+                raise Unsupported(f"line {number + 1} is nested under another: {text.strip()}")
             try:
                 tree = self.read(text.strip())
-            except _Unsupported as reason:
-                raise _Unsupported(f"line {number + 1} {reason.args[0]}: {text.strip()}") from None
+            except Unsupported as reason:
+                raise Unsupported(f"line {number + 1} {reason.args[0]}: {text.strip()}") from None
             found.append({"text": text.strip(), "tree": tree})
         if not found:
-            raise _Unsupported("it has no lines")
+            raise Unsupported("it has no lines")
         return found
 
     def read(self, text: str) -> dict:
@@ -107,20 +124,20 @@ class _Body:
         from deflang.execute import _DEFINITION, _ENTRY, _USE
 
         execute = self.execute
-        with _reading(execute, self.definition.file, self.names, False):
+        with _reading(execute, self.file, self.names, False):
             modifiers, rest = execute._modifiers(text)
             if modifiers:
-                raise _Unsupported("has a modifier")
+                raise Unsupported("has a modifier")
             if _USE.fullmatch(rest) or any(entry.words is not None and entry.words.matches(rest)
                                            for entry in execute.kernel["statement"].values()):
-                raise _Unsupported("is a statement")
+                raise Unsupported("is a statement")
             definition = _DEFINITION.fullmatch(rest)
             if _ENTRY.fullmatch(rest) or (definition and definition.group(1) in execute.kernel["language"]):
-                raise _Unsupported("declares something")
+                raise Unsupported("declares something")
             try:
                 node = execute._parser.parse(rest)
             except DefException as error:
-                raise _Unsupported(f"cannot be read ({error})") from None
+                raise Unsupported(f"cannot be read ({error})") from None
         return self.tree(node)
 
     def tree(self, node) -> dict:
@@ -128,16 +145,16 @@ class _Body:
             try:
                 return {"literal": self.value(node.value)}
             except DefException as error:
-                raise _Unsupported(f"has a value the IR cannot hold ({error})") from None
+                raise Unsupported(f"has a value the IR cannot hold ({error})") from None
         if isinstance(node, Name):
             if node.name not in self.names and not _is_literal(node.name):
-                raise _Unsupported(f"reads {node.name!r}, which is no argument or name the body sets")
+                raise Unsupported(f"reads {node.name!r}, which is no argument or name the body sets")
             return {"name": node.name}
         if node.lost:
-            raise _Unsupported("has no reading in which every argument is a value")
+            raise Unsupported("has no reading in which every argument is a value")
         index = self.ids.get(id(node.definition))
         if index is None:
-            raise _Unsupported("calls a definition the IR does not hold")
+            raise Unsupported("calls a definition the IR does not hold")
         words = [argument for argument in node.arguments
                  if isinstance(argument, str) and not isinstance(argument, Line)]
         self.names.update(word for word in words if _PLAIN_NAME.fullmatch(word))
@@ -157,7 +174,7 @@ class _Body:
         before = set(self.names)
         try:
             return self.read(words.strip())
-        except _Unsupported:
+        except Unsupported:
             self.names = before
             return None
 

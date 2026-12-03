@@ -7,6 +7,8 @@
         --interpreter                           read the sources instead
         --debug                                 read the sources in debug mode
     python -m deflang compile FILE | FOLDER [-o PATH]   build ahead of time (build/NAME.defbuild)
+        --native                                an executable instead (build/NAME), of
+                                                the part of def-lang that compiles so far
     python -m deflang check FILE.def | FOLDER  list its errors without running it
                                                (--json for editors; --text FILE: FILE's
                                                text is read from stdin, saved or not)
@@ -25,7 +27,7 @@ import re
 import sys
 from pathlib import Path
 
-from deflang import build, libraries
+from deflang import build, libraries, native_compile
 from deflang.exception import DefException
 from deflang.execute import Execute
 
@@ -94,6 +96,7 @@ def run_command(rest: list):
 
 
 def compile_command(rest: list):
+    native, rest = "--native" in rest, [item for item in rest if item != "--native"]
     output = None
     for flag in ("-o", "--output"):
         if flag in rest:
@@ -106,6 +109,11 @@ def compile_command(rest: list):
     if len(rest) != 1:
         print(__doc__.strip())
         return 2
+    if native:
+        file = program_file(rest[0]).resolve()
+        target = Path(output) if output else file.parent / "build" / file.stem
+        print(native_compile.compile_native(file, target.resolve()))
+        return 0
     artifact = build.compile_program(rest[0], output)
     print(artifact)
     for line in build.mode_summary(artifact):

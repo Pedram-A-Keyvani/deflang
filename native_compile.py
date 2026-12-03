@@ -1,0 +1,344 @@
+"""`compile --native`: a program as a native executable, without Python.
+
+This file is the frontend. It reads the program with the kernel, takes the trees of
+its lines and of the `def` bodies they call (bodies.py), checks that all of it is
+something the native compiler does, and hands that to `deflang-native`
+(native/compiler), which writes machine code and links it with the native runtime.
+
+Anything else fails the build and says where. What can be compiled today: calls
+between `def`s, the library words in WORDS, whole numbers of 64 bits, floats,
+booleans, nothing, texts written in the program, and ranges of numbers.
+"""
+import ast
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from deflang.bodies import LineReader, Unsupported
+from deflang.exception import DefException
+from deflang.execute import Execute
+from deflang.ir import _value, lower_program
+from deflang.values import as_code, describe, parse_number
+
+# the Python bodies the runtime implements, as they are written: a library that
+# changes one is refused, not silently run with the old meaning
+WORDS = {
+    "A0 + A1": ("add", ("return number(A0) + number(A1)",)),
+    "A0 - A1": ("sub", ("return number(A0) - number(A1)",)),
+    "A0 * A1": ("mul", ("return number(A0) * number(A1)",)),
+    "A0 / A1": ("div", ("return number(number(A0) / number(A1))",)),
+    "A0 < A1": ("lt", ("return number(A0) < number(A1)",)),
+    "A0 > A1": ("gt", ("return number(A0) > number(A1)",)),
+    "A0 <= A1": ("le", ("return number(A0) <= number(A1)",)),
+    "A0 >= A1": ("ge", ("return number(A0) >= number(A1)",)),
+    "A0 = A1": ("eq", ("try:", "    return number(A0) == number(A1)",
+                       "except DefException:", "    return A0 == A1")),
+    "numbers from A0 to A1": ("range", ("START, END = number(A0), number(A1)",
+                                        "STEP = 1 if END >= START else -1",
+                                        "return list(range(START, END + STEP, STEP))")),
+    "say A0": ("say", ("self.say(A0)",)),
+    "A0 is A1": ("set", ('self["variables"][A0] = self.run(A1)',)),
+    "A0 if A1 otherwise A2": ("if", ("return self.run(A0) if self.run(A1) else self.run(A2)",)),
+    "for each A0 in A1 : A2": ("each", ("for ITEM in self.run(A1):", '    self["variables"][A0] = ITEM',
+                                        "    self.run(A2)")),
+    "A0 means A1": ("means", ('self["aliases"][A0] = A1',)),
+}
+WRITTEN = {"set", "if", "each", "means"}  # these get their words, not values
+# sha-256 of the `does` of `language def` that the compiler implements
+DEF_LANGUAGE = "3d056c881f703a2aa5da4af489c7c80b10aad79466549eace4c938e5ad6339ed"
+_NAME = re.compile(r"[^\W\d]\w*")
+_SMALLEST, _LARGEST = -2 ** 63, 2 ** 63 - 1
+
+
+def compiler() -> Path:
+    """The native compiler: $DEFLANG_NATIVE, or the one built beside the kernel."""
+    given = os.environ.get("DEFLANG_NATIVE")
+    path = Path(given) if given else Path(__file__).parent / "native" / "compiler" / "target" / "release" / "deflang-native"
+    if not path.is_file():
+        raise DefException(f"no native compiler at {path}: build it with `cargo build --release` "
+                           f"in {Path(__file__).parent / 'native' / 'compiler'}")
+    return path
+
+
+def compile_native(program: Path, output: Path) -> Path:
+    """Write `program` (a .def file) as the executable `output`."""
+    source = translate(program)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="deflang-native-") as folder:
+        given = Path(folder) / "program.txt"
+        given.write_text(source)
+        done = subprocess.run([str(compiler()), str(given), str(output)], capture_output=True, text=True)
+    if done.returncode:
+        raise DefException(f"the native compiler failed: {done.stderr.strip()}")
+    return output
+
+
+def translate(program: Path) -> str:
+    """The program in the form deflang-native reads (native/compiler/README.md)."""
+    program = program.resolve()
+    if not program.is_file():
+        raise DefException(f"no program {program}")
+    execute = Execute(output=lambda value: None)
+    execute.program_dir = program.parent
+    execute.compiling = True
+    seen = _Seen(execute)
+    reader = LineReader(execute, None, seen, _value)
+    own, applied = [], 0  # own: the program's lines to run, (where, tree)
+    for number, line in enumerate(program.read_text().splitlines(), start=1):
+        execute._line_number = number
+        execute.run(line)
+        # what a build would replay: a library's lines now (they may only change how
+        # the lines after them read), the program's own as the executable's lines
+        for kind, text, file, at in execute.compiled_lines[applied:]:
+            if kind != "run":
+                continue
+            if file is None:
+                where = f"{program.name}:{number}"
+                if line[:1].isspace():
+                    raise DefException(f"{where}: not compiled yet: an indented line: {line.strip()}")
+                try:
+                    own.append((where, reader.read(line.strip())))
+                except Unsupported as reason:
+                    raise DefException(f"{where}: not compiled yet: this line {reason.args[0]}") from None
+            else:
+                _apply(execute, file, text, at)
+        applied = len(execute.compiled_lines)
+    return _Program(execute, program, seen.found).write(own)
+
+
+class _Seen:
+    """Names the definitions the program's lines call, as they are met."""
+
+    def __init__(self, execute):
+        self.execute, self.found = execute, {}
+
+    def get(self, key):
+        if key not in self.found:
+            self.found[key] = next((d for d in self.execute.definitions if id(d) == key), None)
+        return key if self.found[key] is not None else None
+
+
+def _apply(execute, file: Path, text: str, number: int):
+    """Run a library's top-level line now, if it only says what words mean."""
+    if not text.strip():
+        return
+    try:
+        node = execute._parser.parse(text.strip())
+        definition = node.definition
+    except (AttributeError, DefException):
+        definition = None
+    if definition is None or _word(definition) != "means":
+        raise DefException(f"{file}:{number}: not compiled yet: a library line that runs: {text.strip()}")
+    node.evaluate(execute)
+
+
+def _word(definition):
+    """The native word a definition is, or None."""
+    known = WORDS.get(definition.source)
+    if known is None or definition.language != "python" or definition.hooks:
+        return None
+    op, body = known
+    lines = tuple(re.sub(r"a\[(\d)\]", r"A\1", line.rstrip()) for line in definition.lines() if line.strip())
+    if lines != body or (definition.argument_mode == "written") != (op in WRITTEN):
+        return None
+    return op
+
+
+def _hex(text: str) -> str:
+    return "x" + text.encode("utf-8").hex()
+
+
+class _Program:
+    def __init__(self, execute, program: Path, called_by_lines: dict):
+        self.execute, self.program = execute, program
+        ir = lower_program(execute)
+        records = ir["definition_records"]
+        # the calls in a def's tree name definitions by their IR ids
+        self.of_bodies = dict(zip(ir["program_definitions"], execute.definitions))
+        self.of_lines = called_by_lines
+        self.bodies = {id(definition): records[index].get("tree") for index, definition in self.of_bodies.items()}
+        self.texts = {}  # text -> index
+        self.sites = {}  # segments -> index
+        self.functions = {}  # id(definition) -> function index
+        self.waiting = []
+
+    def write(self, lines: list) -> str:
+        main = _Function(self, self.of_lines, None, self.program.name, [])
+        main_code = [main.expression(tree, where) for where, tree in lines]
+        functions = []
+        while len(functions) < len(self.waiting):
+            functions.append(self._function(*self.waiting[len(functions)]))
+        out = ["texts", str(len(self.texts))]
+        for text in self.texts:
+            number = parse_number(text)
+            if number is None:
+                kind = "no 0"
+            elif isinstance(number, int):
+                kind = f"int {number}" if _SMALLEST <= number <= _LARGEST else "big 0"
+            else:
+                kind = f"float {_bits(number)}"
+            out.append(f"{_hex(text)} {_hex(describe(text))} {_hex(as_code(text))} {kind}")
+        out += ["sites", str(len(self.sites))]
+        for segments in self.sites:
+            out.append(" ".join([str(len(segments))] + [
+                f"p {part}" if isinstance(part, int) else f"t {_hex(part)}" for part in segments]))
+        out += ["functions", str(len(functions))] + functions
+        out.append(main.code(main_code))
+        return "\n".join(out) + "\n"
+
+    def function(self, definition, where: str) -> int:
+        """The function of a def, to be written."""
+        if id(definition) not in self.functions:
+            self.functions[id(definition)] = len(self.waiting)
+            self.waiting.append((definition, where))
+        return self.functions[id(definition)]
+
+    def _function(self, definition, where: str) -> str:
+        name = f"`{definition.source}`" + (f" ({definition.file})" if definition.file else "")
+        body = self.bodies.get(id(definition))
+        if body is None or "unsupported" in body:
+            reason = body["unsupported"] if body else "it has no body"
+            raise DefException(f"{where}: not compiled yet: {name}: {reason}")
+        if body["language"] != DEF_LANGUAGE:
+            raise DefException(f"{where}: this compiler does not know this `language def`")
+        prefix = self.execute._place(definition.file)["argument"]
+        parameters = [f"{prefix}{n}" for n in range(len(definition.patterns[0].groupindex))]
+        function = _Function(self, self.of_bodies, definition.file, name, parameters)
+        return function.code([function.expression(line["tree"], name) for line in body["lines"]])
+
+    def text(self, text: str) -> int:
+        return self.texts.setdefault(text, len(self.texts))
+
+
+def _bits(number: float) -> int:
+    return struct.unpack("<q", struct.pack("<d", number))[0]
+
+
+class _Function:
+    """One function's variables: which names are set for certain where."""
+
+    def __init__(self, program: _Program, definitions: dict, file, name: str, parameters: list):
+        self.program, self.name, self.parameters = program, name, parameters
+        self.definitions = definitions  # what the calls in its trees name
+        self.shared = program.execute._place(file)["names"]
+        self.slots = {parameter: n for n, parameter in enumerate(parameters)}
+        self.set = set(parameters)  # set on every way here
+        self.maybe = set(parameters)  # set on some way here
+
+    def code(self, lines: list) -> str:
+        return " ".join([str(len(self.parameters)), str(len(self.slots)), str(len(lines))] + lines)
+
+    def fail(self, where: str, why: str):
+        raise DefException(f"{where}: not compiled yet: {why}")
+
+    def site(self, text: str) -> int:
+        """A call's text as an error shows it: the words written for this function's
+        arguments are filled in when it happens (Execute._display_text)."""
+        segments = [text]
+        if self.parameters:
+            alternatives = "|".join(sorted(map(re.escape, self.parameters), key=len, reverse=True))
+            pattern = re.compile(r'(?P<quote>"(?:\\.|[^"\\])*")|(?<!\w)(?P<name>' + alternatives + r')(?!\w)')
+            segments, last = [], 0
+            for match in pattern.finditer(text):
+                if match.group("name"):
+                    segments += [text[last:match.start()], self.parameters.index(match.group("name"))]
+                    last = match.end()
+            segments.append(text[last:])
+        return self.program.sites.setdefault(tuple(segments), len(self.program.sites))
+
+    def literal(self, value, where: str) -> str:
+        if value is None:
+            return "none"
+        if isinstance(value, bool):
+            return f"bool {int(value)}"
+        if isinstance(value, int):
+            if not _SMALLEST <= value <= _LARGEST:
+                self.fail(where, f"{value} does not fit in 64 bits")
+            return f"int {value}"
+        if isinstance(value, float):
+            return f"float {_bits(value)}"
+        if isinstance(value, str):
+            return f"text {self.program.text(value)}"
+        self.fail(where, f"a {type(value).__name__} value: {value!r}")
+
+    def expression(self, node: dict, where: str) -> str:
+        if "literal" in node:
+            value = node["literal"]
+            if isinstance(value, dict):
+                self.fail(where, "a value of a kind the compiler does not have")
+            return self.literal(value, where)
+        if "name" in node:
+            return self.read(node["name"], where)
+        definition = self.definitions[node["call"]]
+        arguments = node["arguments"]
+        if definition.language == "def":
+            values = [self.value(argument, where) for argument in arguments]
+            function = self.program.function(definition, where)
+            return " ".join(["call", str(function), str(self.site(node["text"])), str(len(values))] + values)
+        op = _word(definition)
+        if op is None or op == "means":
+            self.fail(where, f"the word `{definition.source}`"
+                             + (f" of {definition.file}" if definition.file else ""))
+        if op == "set":
+            name, words = arguments
+            value = self.words(words, where)
+            return f"set {self.write(name['words'], where)} {value}"
+        if op == "if":
+            then, condition, otherwise = arguments
+            condition = self.words(condition, where)
+            before, seen = set(self.set), set(self.maybe)
+            then = self.words(then, where)
+            after_then, seen_then = self.set, self.maybe
+            self.set, self.maybe = set(before), set(seen)
+            otherwise = self.words(otherwise, where)
+            self.set &= after_then
+            self.maybe |= seen_then
+            return f"if {condition} {then} {otherwise}"
+        if op == "each":
+            name, items, step = arguments
+            items = self.words(items, where)
+            before = set(self.set)
+            # a second round sees what the first set: nothing may count on it, though
+            slot = self.write(name["words"], where)
+            step = self.words(step, where)
+            self.set = before
+            return f"each {self.site(node['text'])} {slot} {items} {step}"
+        values = [self.value(argument, where) for argument in arguments]
+        if op == "say":
+            return f"say {values[0]}"
+        return " ".join([op, str(self.site(node["text"]))] + values)
+
+    def value(self, argument: dict, where: str) -> str:
+        if "words" in argument or "kept" in argument:
+            self.fail(where, "words handed over as a value")
+        return self.expression(argument, where)
+
+    def words(self, argument: dict, where: str) -> str:
+        """The expression a phrase's words are, run where the phrase runs."""
+        if argument.get("tree") is None:
+            self.fail(where, f"words that are not an expression: {argument.get('words', argument)}")
+        return self.expression(argument["tree"], where)
+
+    def write(self, name: str, where: str) -> int:
+        if not _NAME.fullmatch(name):
+            self.fail(where, f"setting {name!r}, which is not a plain name")
+        if name in self.shared:
+            self.fail(where, f"setting the shared variable {name!r}")
+        self.set.add(name)
+        self.maybe.add(name)
+        return self.slots.setdefault(name, len(self.slots))
+
+    def read(self, name: str, where: str) -> str:
+        if name in self.set:
+            return f"var {self.slots[name]}"
+        if name in self.maybe:
+            self.fail(where, f"{name!r} may be read before it is set")
+        try:
+            return self.literal(ast.literal_eval(name), where)
+        except (ValueError, SyntaxError):
+            self.fail(where, f"{name!r} is read, and no line before sets it")

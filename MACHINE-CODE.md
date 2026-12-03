@@ -1,7 +1,7 @@
 # Compiling def-lang to machine code
 
-Status: proposal. Stages 1 to 3 are implemented; no program runs as machine code
-yet.
+Status: proposal. Stages 1 to 4 are implemented: a small part of def-lang
+compiles to a native executable (`native/compiler`).
 
 ## Target
 
@@ -144,6 +144,23 @@ Each stage ends with a check that decides whether the next one starts.
 
 A feature the compiler does not support fails the build with its source line.
 
+## First executable
+
+`def-lang compile --native` builds one; [native/compiler](native/compiler/README.md)
+says what it compiles and how it differs from the interpreter. The check of stage 4,
+on the machine of the baseline below:
+
+| Loop of calls, 1,000,000 iterations | Time |
+|---|---|
+| native executable, whole process (best / median, over several runs) | 1.65–2.1 / 1.8–2.2 ms |
+| the same without writing small `def`s where they are called | 3.5 ms |
+| an executable that only prints a number | 0.4 ms |
+| hand-written Rust body, whole call | 0.7 ms |
+
+The limit was about 2 ms. The result is at the limit: under it on a quiet
+machine, slightly over it under some load. Reaching it took two optimizations:
+code specialized for the kinds of values, and small `def`s inlined.
+
 ## Body trees
 
 The IR (version 2) gives each `def` definition either its lines as trees whose
@@ -174,13 +191,11 @@ prebuilt. Linking still needs the platform's linker.
 ## Decisions needed
 
 1. **May a compiled executable contain Python?** Recommended: only when asked for.
-2. **Integers.** Python's are unbounded, and an executable has no interpreter to
-   fall back to. Either compiled integers are 64-bit and overflow is an error, or
-   the runtime implements big integers. Recommended: start with the error.
+2. **Integers.** Decided: compiled integers are 64-bit, and overflow is an error.
 3. **Shared variables under concurrency.** Recommended: each read and write is
    atomic, and libraries offer locks for anything larger.
 4. **How native library words are declared.** Either a second body for the same
    phrase in another language (new syntax), or a separate native library that
    replaces the phrase with `replaces`-like rules. Needs its own short design.
-5. **Code generator for `def` bodies.** Recommended: Cranelift inside the prebuilt
+5. **Code generator for `def` bodies.** Decided: Cranelift inside the prebuilt
    compiler, so a program needs only the toolchains of its own body languages.

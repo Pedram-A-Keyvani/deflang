@@ -1,0 +1,640 @@
+//! Machine code for a program, with Cranelift.
+//!
+//! A value is three words (tag, x, y; see the runtime). Where only one kind is
+//! possible (types.rs), the tag is not kept, and y only for a range. A function
+//! takes how deep the calls are and its arguments, and gives one value; one tagged
+//! ERROR goes straight back up.
+
+use std::collections::HashMap;
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+
+use crate::input::{Expression, Function, Program};
+use crate::types::{self as kind, only, Instance, Kinds, Types};
+
+const NONE: i64 = 0;
+const BOOL: i64 = 1;
+const INT: i64 = 2;
+const FLOAT: i64 = 3;
+const TEXT: i64 = 4;
+const RANGE: i64 = 5;
+const ERROR: i64 = 6;
+
+/// Calls inside calls before a program is taken never to finish.
+const DEEPEST: i64 = 10_000;
+
+const WORD: cranelift_codegen::ir::Type = cranelift_codegen::ir::types::I64;
+
+/// A value in registers, and the kinds it can be.
+#[derive(Clone, Copy)]
+struct Triple(Value, Value, Value, Kinds);
+
+/// A variable: only the words its kinds need.
+#[derive(Clone, Copy)]
+struct Slots {
+    tag: Option<Variable>,
+    x: Variable,
+    y: Option<Variable>,
+    kinds: Kinds,
+}
+
+fn has_tag(kinds: Kinds) -> bool {
+    only(kinds).is_none()
+}
+
+fn has_y(kinds: Kinds) -> bool {
+    only(kinds).is_none_or(|tag| tag == RANGE)
+}
+
+/// The words an argument of these kinds is passed in.
+fn passed(kinds: Kinds) -> usize {
+    1 + has_tag(kinds) as usize + has_y(kinds) as usize
+}
+
+/// The words a value of these kinds is returned in: always a tag, which may say ERROR.
+fn returned(kinds: Kinds) -> usize {
+    2 + has_y(kinds) as usize
+}
+
+fn error(problem: impl std::fmt::Display) -> String {
+    format!("code generation: {problem}")
+}
+
+struct Runtime {
+    init: FuncId,
+    operate: FuncId,
+    not_iterable: FuncId,
+    too_deep: FuncId,
+    truth: FuncId,
+    say: FuncId,
+    result: FuncId,
+}
+
+fn signature(module: &ObjectModule, takes: usize, gives: usize) -> Signature {
+    let mut signature = module.make_signature();
+    signature.params = vec![AbiParam::new(WORD); takes];
+    signature.returns = vec![AbiParam::new(WORD); gives];
+    signature
+}
+
+pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
+    let mut flags = settings::builder();
+    for (name, value) in [("opt_level", "speed"), ("is_pic", "true"), ("enable_multi_ret_implicit_sret", "true")] {
+        flags.set(name, value).map_err(error)?;
+    }
+    let target = cranelift_native::builder().map_err(error)?.finish(settings::Flags::new(flags)).map_err(error)?;
+    let builder = ObjectBuilder::new(target, "program", cranelift_module::default_libcall_names()).map_err(error)?;
+    let mut module = ObjectModule::new(builder);
+
+    let mut import = |name: &str, takes: usize, gives: usize| {
+        let signature = signature(&module, takes, gives);
+        module.declare_function(name, Linkage::Import, &signature).map_err(error)
+    };
+    let runtime = Runtime {
+        init: import("rt_init", 2, 0)?,
+        operate: import("rt_operate", 5, 0)?,
+        not_iterable: import("rt_not_iterable", 3, 0)?,
+        too_deep: import("rt_too_deep", 2, 0)?,
+        truth: import("rt_truth", 1, 1)?,
+        say: import("rt_say", 1, 0)?,
+        result: import("rt_result", 1, 0)?,
+    };
+
+    let types = Types::infer(program)?;
+    let mut functions = Vec::new();
+    for (number, instance) in types.instances.iter().enumerate() {
+        let takes = 1 + instance.parameters.iter().map(|kinds| passed(*kinds)).sum::<usize>();
+        let signature = signature(&module, takes, returned(instance.result));
+        let id = module.declare_function(&format!("dl_def_{number}"), Linkage::Local, &signature).map_err(error)?;
+        functions.push((id, signature));
+    }
+    let main_signature = signature(&module, 0, 1);
+    let main = module.declare_function("dl_main", Linkage::Export, &main_signature).map_err(error)?;
+
+    let tables = module.declare_data("dl_tables", Linkage::Local, false, false).map_err(error)?;
+    let mut data = DataDescription::new();
+    data.define(program.tables.as_bytes().to_vec().into_boxed_slice());
+    module.define_data(tables, &data).map_err(error)?;
+
+    let recursive = module.declare_data("dl_recursive", Linkage::Export, false, false).map_err(error)?;
+    let mut data = DataDescription::new();
+    data.define(Box::new([types.recursive(program) as u8]));
+    module.define_data(recursive, &data).map_err(error)?;
+
+    let ids: Vec<FuncId> = functions.iter().map(|(id, _)| *id).collect();
+    let mut context = module.make_context();
+    let mut shared = FunctionBuilderContext::new();
+    let lines = Instance { function: 0, parameters: Vec::new(), variables: types.main.clone(), result: kind::NONE };
+    let bodies = types.instances.iter().zip(&functions).map(|(instance, (id, signature))| {
+        (&program.functions[instance.function], instance, *id, signature.clone(), false)
+    });
+    for (body, instance, id, signature, is_main) in bodies.chain([(&program.main, &lines, main, main_signature, true)]) {
+        context.func.signature = signature;
+        let config = module.target_config();
+        {
+            let builder = FunctionBuilder::new(&mut context.func, &mut shared);
+            let mut writer = Writer { module: &mut module, builder, runtime: &runtime, types: &types, program, functions: &ids, instance,
+                                      imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), depth: None, gives: instance.result, is_main };
+            if is_main {
+                writer.main(body, tables, program.tables.len())?;
+            } else {
+                writer.function(body)?;
+            }
+            writer.builder.seal_all_blocks();
+            writer.builder.finalize(config);
+        }
+        module.define_function(id, &mut context).map_err(|problem| error(format!("{problem:?}")))?;
+        module.clear_context(&mut context);
+    }
+    module.finish().emit().map_err(error)
+}
+
+/// A def small enough to write where it is called: one line that only works on its
+/// arguments, so it calls nothing and sets nothing.
+fn small(function: &Function) -> bool {
+    fn size(expression: &Expression) -> Option<usize> {
+        Some(match expression {
+            Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => 1,
+            Expression::Operate(_, _, a, b) => 1 + size(a)? + size(b)?,
+            _ => return None,
+        })
+    }
+    function.lines.len() == 1 && function.variables == function.parameters && size(&function.lines[0]).is_some_and(|size| size <= 16)
+}
+
+struct Writer<'a, 'b> {
+    module: &'a mut ObjectModule,
+    builder: FunctionBuilder<'b>,
+    runtime: &'a Runtime,
+    types: &'a Types,
+    program: &'a Program<'a>,
+    functions: &'a [FuncId],
+    instance: &'a Instance,
+    imported: HashMap<FuncId, cranelift_codegen::ir::FuncRef>,
+    variables: Vec<Slots>,
+    parameters: Vec<Triple>, // as the call gave them: errors show these
+    depth: Option<Value>,
+    gives: Kinds, // what the function being written returns
+    is_main: bool,
+}
+
+impl Writer<'_, '_> {
+    fn constant(&mut self, n: i64) -> Value {
+        self.builder.ins().iconst(WORD, n)
+    }
+
+    /// A constant of the kind `tag`.
+    fn triple(&mut self, tag: i64, x: i64) -> Triple {
+        Triple(self.constant(tag), self.constant(x), self.constant(0), 1 << tag)
+    }
+
+    /// No value, after an error.
+    fn failed(&mut self) -> Triple {
+        Triple(self.constant(ERROR), self.constant(0), self.constant(0), 0)
+    }
+
+    fn slots(&mut self, kinds: Kinds) -> Slots {
+        let tag = has_tag(kinds).then(|| self.builder.declare_var(WORD));
+        let x = self.builder.declare_var(WORD);
+        let y = has_y(kinds).then(|| self.builder.declare_var(WORD));
+        Slots { tag, x, y, kinds }
+    }
+
+    fn store(&mut self, slots: Slots, value: Triple) {
+        if let Some(tag) = slots.tag {
+            self.builder.def_var(tag, value.0);
+        }
+        self.builder.def_var(slots.x, value.1);
+        if let Some(y) = slots.y {
+            self.builder.def_var(y, value.2);
+        }
+    }
+
+    fn load(&mut self, slots: Slots) -> Triple {
+        let x = self.builder.use_var(slots.x);
+        let tag = slots.tag.map(|tag| self.builder.use_var(tag));
+        let y = slots.y.map(|y| self.builder.use_var(y));
+        self.assemble(slots.kinds, tag, x, y)
+    }
+
+    /// A value from the words its kinds have, the others filled in.
+    fn assemble(&mut self, kinds: Kinds, tag: Option<Value>, x: Value, y: Option<Value>) -> Triple {
+        let tag = match tag {
+            Some(tag) => tag,
+            None => self.constant(only(kinds).expect("one kind")),
+        };
+        let y = match y {
+            Some(y) => y,
+            None => self.constant(0),
+        };
+        Triple(tag, x, y, kinds)
+    }
+
+    fn call(&mut self, function: FuncId, arguments: &[Value]) -> Vec<Value> {
+        let reference = match self.imported.get(&function) {
+            Some(reference) => *reference,
+            None => {
+                let reference = self.module.declare_func_in_func(function, self.builder.func);
+                self.imported.insert(function, reference);
+                reference
+            }
+        };
+        let call = self.builder.ins().call(reference, arguments);
+        self.builder.inst_results(call).to_vec()
+    }
+
+    /// Values written where the runtime can read them: their address.
+    fn spill(&mut self, values: &[Triple]) -> Value {
+        let size = 24 * values.len().max(1) as u32;
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+        let pointer = self.module.target_config().pointer_type();
+        for (n, value) in values.iter().enumerate() {
+            for (part, word) in [value.0, value.1, value.2].into_iter().enumerate() {
+                self.builder.ins().stack_store(pointer, word, slot, (24 * n + 8 * part) as i32);
+            }
+        }
+        self.builder.ins().stack_addr(pointer, slot, 0)
+    }
+
+    fn parameters_address(&mut self) -> Value {
+        let parameters = self.parameters.clone();
+        self.spill(&parameters)
+    }
+
+    fn is(&mut self, tag: Value, kind: i64) -> Value {
+        self.builder.ins().icmp_imm_s(IntCC::Equal, tag, kind)
+    }
+
+    /// Go on in a new block when `condition` holds, elsewhere in the returned one.
+    fn branch(&mut self, condition: Value) -> cranelift_codegen::ir::Block {
+        let yes = self.builder.create_block();
+        let no = self.builder.create_block();
+        self.builder.ins().brif(condition, yes, &[], no, &[]);
+        self.builder.switch_to_block(yes);
+        no
+    }
+
+    /// The block being written almost never runs: keep it out of the way.
+    fn rarely(&mut self) {
+        let block = self.builder.current_block().unwrap();
+        self.builder.set_cold_block(block);
+    }
+
+    /// Leave with the error whose message the runtime has.
+    fn give_up(&mut self) {
+        if self.is_main {
+            let one = self.constant(1);
+            self.builder.ins().return_(&[one]);
+        } else {
+            let failed = self.failed();
+            self.give(failed);
+        }
+    }
+
+    fn check(&mut self, value: Triple) {
+        let failed = self.is(value.0, ERROR);
+        let fine = self.branch(failed);
+        self.rarely();
+        self.give_up();
+        self.builder.switch_to_block(fine);
+    }
+
+    /// Return `value` from a def.
+    fn give(&mut self, value: Triple) {
+        let words = [value.0, value.1, value.2];
+        self.builder.ins().return_(&words[..returned(self.gives)]);
+    }
+
+    fn start(&mut self, body: &Function) {
+        let entry = self.builder.create_block();
+        self.builder.append_block_params_for_function_params(entry);
+        self.builder.switch_to_block(entry);
+        let given = self.builder.block_params(entry).to_vec();
+        if !self.is_main {
+            self.depth = Some(given[0]);
+            let mut words = given[1..].iter().copied();
+            let mut word = || words.next().expect("a word of a parameter");
+            for kinds in &self.instance.parameters {
+                let tag = has_tag(*kinds).then(&mut word);
+                let x = word();
+                let y = has_y(*kinds).then(&mut word);
+                let value = self.assemble(*kinds, tag, x, y);
+                self.parameters.push(value);
+            }
+        }
+        for number in 0..body.variables {
+            let slots = self.slots(self.instance.variables[number]);
+            let value = match self.parameters.get(number) {
+                Some(value) => *value,
+                // never read before a line sets it
+                None => self.triple(NONE, 0),
+            };
+            self.store(slots, value);
+            self.variables.push(slots);
+        }
+    }
+
+    /// A def: its value is the value of the last line that has one.
+    fn function(&mut self, body: &Function) -> Result<(), String> {
+        self.start(body);
+        let result = self.slots(self.gives);
+        let nothing = self.triple(NONE, 0);
+        self.store(result, nothing);
+        let mut kinds = kind::NONE;
+        for line in &body.lines {
+            let value = self.expression(line)?;
+            kinds = kind::after(kinds, value.3);
+            if value.3 & kind::NONE == 0 {
+                self.store(result, value);
+            } else if value.3 != kind::NONE {
+                let has_none = self.is(value.0, NONE);
+                let done = self.builder.create_block();
+                let keep = self.builder.create_block();
+                self.builder.ins().brif(has_none, done, &[], keep, &[]);
+                self.builder.switch_to_block(keep);
+                self.store(result, value);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(done);
+            }
+        }
+        let value = self.load(result);
+        self.give(value);
+        Ok(())
+    }
+
+    /// The program's lines: each value is shown.
+    fn main(&mut self, body: &Function, tables: cranelift_module::DataId, length: usize) -> Result<(), String> {
+        self.start(body);
+        let global = self.module.declare_data_in_func(tables, self.builder.func);
+        let pointer = self.module.target_config().pointer_type();
+        let address = self.builder.ins().symbol_value(pointer, global);
+        let length = self.constant(length as i64);
+        self.call(self.runtime.init, &[address, length]);
+        for line in &body.lines {
+            let value = self.expression(line)?;
+            let address = self.spill(&[value]);
+            self.call(self.runtime.result, &[address]);
+        }
+        let zero = self.constant(0);
+        self.builder.ins().return_(&[zero]);
+        Ok(())
+    }
+
+    fn variable(&self, number: usize) -> Result<Slots, String> {
+        self.variables.get(number).copied().ok_or_else(|| error("no such variable"))
+    }
+
+    /// The code that works out `expression`; an error leaves the function.
+    fn expression(&mut self, expression: &Expression) -> Result<Triple, String> {
+        Ok(match expression {
+            Expression::None => self.triple(NONE, 0),
+            Expression::Bool(b) => self.triple(BOOL, *b as i64),
+            Expression::Int(n) => self.triple(INT, *n),
+            Expression::Float(bits) => self.triple(FLOAT, *bits),
+            Expression::Text(index) => self.triple(TEXT, *index as i64),
+            Expression::Variable(number) => {
+                let slots = self.variable(*number)?;
+                self.load(slots)
+            }
+            Expression::Set(number, value) => {
+                let value = self.expression(value)?;
+                let slots = self.variable(*number)?;
+                self.store(slots, value);
+                self.triple(NONE, 0)
+            }
+            Expression::Say(value) => {
+                let value = self.expression(value)?;
+                let address = self.spill(&[value]);
+                self.call(self.runtime.say, &[address]);
+                self.triple(NONE, 0)
+            }
+            Expression::Operate(operation, site, a, b) => {
+                let a = self.expression(a)?;
+                let b = self.expression(b)?;
+                self.operate(*operation, *site, a, b)
+            }
+            Expression::If(condition, then, otherwise) => {
+                let condition = self.expression(condition)?;
+                let truth = self.truth(condition);
+                let kinds = self.kinds_of(then)? | self.kinds_of(otherwise)?;
+                let result = self.slots(kinds);
+                let join = self.builder.create_block();
+                let no = self.branch(truth);
+                let value = self.expression(then)?;
+                self.store(result, value);
+                self.builder.ins().jump(join, &[]);
+                self.builder.switch_to_block(no);
+                let value = self.expression(otherwise)?;
+                self.store(result, value);
+                self.builder.ins().jump(join, &[]);
+                self.builder.switch_to_block(join);
+                self.load(result)
+            }
+            Expression::Each(site, number, items, step) => {
+                let items = self.expression(items)?;
+                if items.3 != kind::RANGE {
+                    let is_range = self.is(items.0, RANGE);
+                    let other = self.branch(is_range);
+                    let numbers = self.builder.current_block().unwrap();
+                    self.builder.switch_to_block(other);
+                    self.rarely();
+                    let given = self.spill(&[items]);
+                    let parameters = self.parameters_address();
+                    let site = self.constant(*site as i64);
+                    self.call(self.runtime.not_iterable, &[site, given, parameters]);
+                    self.give_up();
+                    self.builder.switch_to_block(numbers);
+                }
+                let (first, last) = (items.1, items.2);
+                let up = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, last, first);
+                let (one, minus) = (self.constant(1), self.constant(-1));
+                let stride = self.builder.ins().select(up, one, minus);
+                let current = self.builder.declare_var(WORD);
+                self.builder.def_var(current, first);
+                let again = self.builder.create_block();
+                self.builder.ins().jump(again, &[]);
+                self.builder.switch_to_block(again);
+                let n = self.builder.use_var(current);
+                let item = self.assemble(kind::INT, None, n, None);
+                let slots = self.variable(*number)?;
+                self.store(slots, item);
+                self.expression(step)?;
+                // stop at the last number, before stepping past what 64 bits hold
+                let n = self.builder.use_var(current);
+                let more = self.builder.ins().icmp(IntCC::NotEqual, n, last);
+                let done = self.branch(more);
+                let next = self.builder.ins().iadd(n, stride);
+                self.builder.def_var(current, next);
+                self.builder.ins().jump(again, &[]);
+                self.builder.switch_to_block(done);
+                self.triple(NONE, 0)
+            }
+            Expression::Call(function, site, arguments) => {
+                let values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
+                let depth = match self.depth {
+                    Some(depth) => depth,
+                    None => self.constant(0),
+                };
+                let too_deep = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, depth, DEEPEST);
+                let fine = self.branch(too_deep);
+                self.rarely();
+                let parameters = self.parameters_address();
+                let site = self.constant(*site as i64);
+                self.call(self.runtime.too_deep, &[site, parameters]);
+                self.give_up();
+                self.builder.switch_to_block(fine);
+                let kinds: Vec<Kinds> = values.iter().map(|value| value.3).collect();
+                let number = self.types.instance(*function, &kinds).ok_or_else(|| error("a call whose kinds were not seen"))?;
+                let body = &self.program.functions[*function];
+                if small(body) {
+                    return self.inline(number, &body.lines[0], values);
+                }
+                let deeper = self.builder.ins().iadd_imm_s(depth, 1);
+                let mut given = vec![deeper];
+                for value in &values {
+                    if has_tag(value.3) {
+                        given.push(value.0);
+                    }
+                    given.push(value.1);
+                    if has_y(value.3) {
+                        given.push(value.2);
+                    }
+                }
+                let result = self.types.instances[number].result;
+                let gave = self.call(self.functions[number], &given);
+                let y = match gave.get(2) {
+                    Some(y) => *y,
+                    None => self.constant(0),
+                };
+                let value = Triple(gave[0], gave[1], y, result);
+                self.check(value);
+                // the tag is no longer needed where there is one kind
+                self.assemble(result, has_tag(result).then_some(value.0), value.1, Some(value.2))
+            }
+        })
+    }
+
+    /// A small def's line, written here with the call's values as its arguments:
+    /// its errors show them, and go up from here as they would from the call.
+    fn inline(&mut self, number: usize, line: &Expression, values: Vec<Triple>) -> Result<Triple, String> {
+        let slots: Vec<Slots> = values
+            .iter()
+            .map(|value| {
+                let slots = self.slots(value.3);
+                self.store(slots, *value);
+                slots
+            })
+            .collect();
+        let types = self.types;
+        let outer = (self.instance, std::mem::replace(&mut self.variables, slots), std::mem::replace(&mut self.parameters, values));
+        self.instance = &types.instances[number];
+        let value = self.expression(line);
+        (self.instance, self.variables, self.parameters) = outer;
+        value
+    }
+
+    /// The kinds of an expression not yet written, in this instance.
+    fn kinds_of(&self, expression: &Expression) -> Result<Kinds, String> {
+        Ok(match expression {
+            Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) => kind::NONE,
+            Expression::Bool(_) => kind::BOOL,
+            Expression::Int(_) => kind::INT,
+            Expression::Float(_) => kind::FLOAT,
+            Expression::Text(_) => kind::TEXT,
+            Expression::Variable(number) => *self.instance.variables.get(*number).ok_or_else(|| error("no such variable"))?,
+            Expression::Operate(which, _, a, b) => kind::operation(*which, self.kinds_of(a)?, self.kinds_of(b)?),
+            Expression::If(_, then, otherwise) => self.kinds_of(then)? | self.kinds_of(otherwise)?,
+            Expression::Call(function, _, arguments) => {
+                let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
+                let number = self.types.instance(*function, &kinds).ok_or_else(|| error("a call whose kinds were not seen"))?;
+                self.types.instances[number].result
+            }
+        })
+    }
+
+    fn truth(&mut self, value: Triple) -> Value {
+        if value.3 == kind::BOOL || value.3 == kind::INT {
+            return value.1;
+        }
+        let result = self.builder.declare_var(WORD);
+        let join = self.builder.create_block();
+        // BOOL and INT are true when x is not 0; the runtime knows the rest
+        let offset = self.builder.ins().iadd_imm_s(value.0, -BOOL);
+        let simple = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, offset, INT - BOOL);
+        let other = self.branch(simple);
+        self.builder.def_var(result, value.1);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(other);
+        let address = self.spill(&[value]);
+        let truth = self.call(self.runtime.truth, &[address])[0];
+        self.builder.def_var(result, truth);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        self.builder.use_var(result)
+    }
+
+    /// Two whole numbers are worked out here; anything else, and a result that
+    /// does not fit, by the runtime (operations are numbered as it numbers them).
+    fn operate(&mut self, operation: u64, site: u64, a: Triple, b: Triple) -> Triple {
+        let kinds = kind::operation(operation, a.3, b.3);
+        let result = self.slots(kinds);
+        let join = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let compare = match operation {
+            4 => Some(IntCC::SignedLessThan),
+            5 => Some(IntCC::SignedGreaterThan),
+            6 => Some(IntCC::SignedLessThanOrEqual),
+            7 => Some(IntCC::SignedGreaterThanOrEqual),
+            8 => Some(IntCC::Equal),
+            _ => None,
+        };
+        let possible = a.3 & kind::INT != 0 && b.3 & kind::INT != 0;
+        if (operation <= 2 || compare.is_some()) && possible {
+            if a.3 != kind::INT || b.3 != kind::INT {
+                let left = self.is(a.0, INT);
+                let right = self.is(b.0, INT);
+                let both = self.builder.ins().band(left, right);
+                let whole = self.builder.create_block();
+                self.builder.ins().brif(both, whole, &[], slow, &[]);
+                self.builder.switch_to_block(whole);
+            }
+            if let Some(condition) = compare {
+                let holds = self.builder.ins().icmp(condition, a.1, b.1);
+                let holds = self.builder.ins().uextend(WORD, holds);
+                let value = self.assemble(kind::BOOL, None, holds, None);
+                self.store(result, value);
+                self.builder.ins().jump(join, &[]);
+            } else {
+                let (value, overflowed) = match operation {
+                    0 => self.builder.ins().sadd_overflow(a.1, b.1),
+                    1 => self.builder.ins().ssub_overflow(a.1, b.1),
+                    _ => self.builder.ins().smul_overflow(a.1, b.1),
+                };
+                let value = self.assemble(kind::INT, None, value, None);
+                self.store(result, value);
+                self.builder.ins().brif(overflowed, slow, &[], join, &[]);
+            }
+        } else {
+            self.builder.ins().jump(slow, &[]);
+        }
+        self.builder.switch_to_block(slow);
+        self.rarely();
+        let given = self.spill(&[a, b]);
+        let parameters = self.parameters_address();
+        let out = self.spill(&[a]);
+        let (operation, site) = (self.constant(operation as i64), self.constant(site as i64));
+        self.call(self.runtime.operate, &[operation, site, given, parameters, out]);
+        let words: Vec<Value> = (0..3).map(|n| self.builder.ins().load(WORD, MemFlagsData::trusted(), out, 8 * n)).collect();
+        let value = Triple(words[0], words[1], words[2], kinds);
+        self.check(value);
+        self.store(result, value);
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        self.load(result)
+    }
+}
