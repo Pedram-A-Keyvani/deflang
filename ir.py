@@ -11,11 +11,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from deflang.bodies import lower_bodies
 from deflang.exception import DefException
 from deflang.language import _literal_words
 from deflang.values import Code, Line, parse_number
 
-IR_VERSION = 1
+IR_VERSION = 2
 PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
 ENTRY_KINDS = ("language", "flag", "modifier", "statement")
 _NO_FILE_FILTER = object()
@@ -112,6 +113,7 @@ class _Lower:
     def __init__(self):
         self.definitions = []
         self.definition_ids = {}
+        self.lowered = {}  # id -> the Definition lowered there
         self.entries = []
         self.entry_ids = {}
 
@@ -123,6 +125,7 @@ class _Lower:
             return self.definition_ids[key]
         index = len(self.definitions)
         self.definition_ids[key] = index
+        self.lowered[index] = definition
         self.definitions.append(None)  # reserve before lowering recursive hook bodies
         hooks = []
         for hook in getattr(definition, "hooks", ()) or ():
@@ -188,6 +191,10 @@ def lower_program(execute) -> dict:
             continue
         for name, entry in values.items():
             entries[kind][name] = lower.entry(entry)
+
+    # the bodies a compiler can read as trees; the others say why not
+    for index, body in lower_bodies(execute, dict(lower.lowered), lower.definition_ids, _value).items():
+        lower.definitions[index]["tree"] = body
 
     # Reuse the reference kernel's conservative inverted index. Keeping candidate
     # extraction rules identical prevents an optimization from hiding a match.
@@ -343,6 +350,8 @@ def validate_ir(ir: dict) -> None:
             raise DefException("def-lang IR definition has unsupported argument mode")
         if definition.get("pattern_mode") not in ("readable", "regex"):
             raise DefException("def-lang IR definition has unsupported pattern mode")
+        if "tree" in definition:
+            _validate_body(definition["tree"], len(definitions))
         if definition.get("file") is not None and type(definition["file"]) is not str:
             raise DefException("def-lang IR definition has invalid source file")
         if not isinstance(definition.get("body"), list) or not all(
@@ -405,6 +414,39 @@ def validate_ir(ir: dict) -> None:
             or (line.get("file") is not None and type(line["file"]) is not str)
             for line in lines):
         raise DefException("def-lang IR has invalid runtime lines")
+
+
+def _validate_body(body, definition_count: int) -> None:
+    """A lowered body is lines of trees, or the reason there are none (bodies.py)."""
+    invalid = DefException("def-lang IR has an invalid body tree")
+    if not isinstance(body, dict) or type(body.get("language")) is not str:
+        raise invalid
+    if type(body.get("unsupported")) is str:
+        return
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines:
+        raise invalid
+    waiting = []
+    for line in lines:
+        if not isinstance(line, dict) or type(line.get("text")) is not str:
+            raise invalid
+        waiting.append(line.get("tree"))
+    while waiting:
+        node = waiting.pop()
+        if not isinstance(node, dict):
+            raise invalid
+        if "literal" in node or type(node.get("name")) is str:
+            continue
+        target, arguments = node.get("call"), node.get("arguments")
+        if (type(target) is not int or not 0 <= target < definition_count
+                or type(node.get("text")) is not str or not isinstance(arguments, list)):
+            raise invalid
+        for argument in arguments:
+            if isinstance(argument, dict) and type(argument.get("words")) is str:
+                if argument.get("tree") is not None:
+                    waiting.append(argument["tree"])
+            elif not (isinstance(argument, dict) and type(argument.get("kept")) is str):
+                waiting.append(argument)
 
 
 def _validate_hook(hook, definition_count: int) -> None:

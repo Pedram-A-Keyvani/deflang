@@ -267,13 +267,16 @@ Done, with the Python kernel as the host:
 - A differential test and benchmarks in deflang-sample compare interpreted and
   compiled runs.
 
+Done toward machine code, not yet used to run programs:
+
+- A native body interface (version 2). Rust and Go bodies pass its harness.
+- `def` bodies without nesting or statements are trees in the IR.
+
 Ahead, as staged in [MACHINE-CODE.md](MACHINE-CODE.md):
 
-1. A native body interface (version 2). Rust and Go bodies pass its harness.
-2. `def` bodies as trees in the IR.
-3. A first executable that runs a numeric loop without Python.
-4. Kernel behavior in the native runtime, with concurrency.
-5. Native library words, then behavior added while a program runs.
+1. A first executable that runs a numeric loop without Python.
+2. Kernel behavior in the native runtime, with concurrency.
+3. Native library words, then behavior added while a program runs.
 
 The Python kernel remains the reference for behavior. Other languages join as
 backends of the native interface and state whether they produce machine code ahead

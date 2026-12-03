@@ -1,6 +1,7 @@
 # Compiling def-lang to machine code
 
-Status: proposal. Nothing here is implemented.
+Status: proposal. Stages 1 to 3 are implemented; no program runs as machine code
+yet.
 
 ## Target
 
@@ -142,6 +143,19 @@ Each stage ends with a check that decides whether the next one starts.
    Python's regular expressions, or a mode the build names explicitly.
 
 A feature the compiler does not support fails the build with its source line.
+
+## Body trees
+
+The IR (version 2) gives each `def` definition either its lines as trees whose
+calls name definition ids, or the reason it has none; `bodies.py` describes the
+format. Not lowered yet: nested lines, statements, modifiers, declarations,
+hooks, definitions that keep their arguments' words, and lines reading a name
+that is neither an argument nor set by the body. A record only fails a build once
+a compiler needs that body.
+
+The trees are the reading at the end of the build, with every definition known.
+A name handed to a phrase as words counts as one the body may set, so a compiler
+still has to handle the case where it was not set.
 
 ## Compiling `def` bodies and the runtime
 

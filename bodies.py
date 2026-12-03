@@ -1,0 +1,170 @@
+"""Lower the bodies of def-language definitions into trees, for a compiler.
+
+A body is read the way `language def` runs it: its arguments are variables of the
+call, named A0, A1, ..., and its lines run in order. Each line is parsed now, by the
+kernel's own parser, into a tree whose calls name definition ids, so compiled code
+needs no phrase matching.
+
+A phrase that keeps its arguments' words (`A0 is A1`, `for each A0 in A1 : A2`)
+decides at run time what they mean. The tree keeps the words, and beside them the
+tree they read as when run as an expression. A name handed to such a phrase may be
+one it sets, so the lines after it, and the words beside it, may read that name.
+
+A body that cannot be lowered says why; it never fails the build.
+
+Trees (JSON): {"literal": VALUE}, {"name": NAME},
+{"call": ID, "text": TEXT, "arguments": [ARGUMENT, ...]}, where an argument is a
+tree, {"words": TEXT, "tree": TREE or null}, or {"kept": TEXT, "file": FILE or null}.
+"""
+import ast
+import hashlib
+import re
+from contextlib import contextmanager
+
+from deflang.definition import SLOT_REGEX
+from deflang.exception import DefException
+from deflang.tree import Call, Literal, Name
+from deflang.values import Line, Variables
+
+_PLAIN_NAME = re.compile(r"[^\W\d]\w*")
+
+
+class _Unsupported(Exception):
+    """Why a body is not lowered."""
+
+
+def lower_bodies(execute, definitions, ids: dict, value) -> dict:
+    """{id: record} for the def-language definitions among `definitions` ({id: Definition}).
+    `ids` maps id(Definition) to its id; `value` makes a literal JSON-compatible."""
+    entry = execute.kernel["language"].get("def")
+    if entry is None or entry.does is None:
+        return {}
+    # a compiler implements one meaning of `language def`: it checks it has that one
+    meaning = hashlib.sha256("\n".join(entry.does.lines()).encode("utf-8")).hexdigest()
+    found = {}
+    for index, definition in definitions.items():
+        if definition.language != "def" or not definition.body:
+            continue
+        try:
+            record = {"lines": _Body(execute, definition, ids, value).lines()}
+        except _Unsupported as reason:
+            record = {"unsupported": reason.args[0]}
+        record["language"] = meaning
+        found[index] = record
+    return found
+
+
+@contextmanager
+def _reading(execute, file, names, acting):
+    """Parse as the body's lines are read: in its file, seeing `names`, in no scope."""
+    saved = (execute._variables, execute._scope_base, execute._scope_levels, execute._acting,
+             execute._entries)
+    execute._variables = Variables(file, execute._place(file), execute.kernel["shared"],
+                                   own=dict.fromkeys(names))
+    execute._scope_base, execute._scope_levels, execute._acting, execute._entries = (), [], acting, []
+    try:
+        yield
+    finally:
+        (execute._variables, execute._scope_base, execute._scope_levels, execute._acting,
+         execute._entries) = saved
+
+
+class _Body:
+    def __init__(self, execute, definition, ids, value):
+        if definition.hooks:
+            raise _Unsupported("it has hooks")
+        if not definition.reads_values:
+            raise _Unsupported("it keeps its arguments' words")
+        if definition.in_place:
+            raise _Unsupported("it runs in the place of an entry")
+        self.execute, self.definition, self.ids, self.value = execute, definition, ids, value
+        prefix = execute._place(definition.file)["argument"]
+        self.prefix = prefix
+        arguments = len(definition.patterns[0].groupindex)
+        if any(len(pattern.groupindex) != arguments for pattern in definition.patterns):
+            raise _Unsupported("its patterns take different numbers of arguments")
+        self.names = {f"{prefix}{number}" for number in range(arguments)}
+
+    def lines(self) -> list:
+        found = []
+        for number, line in enumerate(self.definition.lines()):
+            text = SLOT_REGEX.sub(lambda match: self.prefix + match.group(1), line)
+            if not text.strip() or text.lstrip().startswith(self.definition.comment):
+                continue
+            if text[0].isspace():
+                raise _Unsupported(f"line {number + 1} is nested under another: {text.strip()}")
+            try:
+                tree = self.read(text.strip())
+            except _Unsupported as reason:
+                raise _Unsupported(f"line {number + 1} {reason.args[0]}: {text.strip()}") from None
+            found.append({"text": text.strip(), "tree": tree})
+        if not found:
+            raise _Unsupported("it has no lines")
+        return found
+
+    def read(self, text: str) -> dict:
+        """The tree of a line that is an expression."""
+        from deflang.execute import _DEFINITION, _ENTRY, _USE
+
+        execute = self.execute
+        with _reading(execute, self.definition.file, self.names, False):
+            modifiers, rest = execute._modifiers(text)
+            if modifiers:
+                raise _Unsupported("has a modifier")
+            if _USE.fullmatch(rest) or any(entry.words is not None and entry.words.matches(rest)
+                                           for entry in execute.kernel["statement"].values()):
+                raise _Unsupported("is a statement")
+            definition = _DEFINITION.fullmatch(rest)
+            if _ENTRY.fullmatch(rest) or (definition and definition.group(1) in execute.kernel["language"]):
+                raise _Unsupported("declares something")
+            try:
+                node = execute._parser.parse(rest)
+            except DefException as error:
+                raise _Unsupported(f"cannot be read ({error})") from None
+        return self.tree(node)
+
+    def tree(self, node) -> dict:
+        if isinstance(node, Literal):
+            try:
+                return {"literal": self.value(node.value)}
+            except DefException as error:
+                raise _Unsupported(f"has a value the IR cannot hold ({error})") from None
+        if isinstance(node, Name):
+            if node.name not in self.names and not _is_literal(node.name):
+                raise _Unsupported(f"reads {node.name!r}, which is no argument or name the body sets")
+            return {"name": node.name}
+        if node.lost:
+            raise _Unsupported("has no reading in which every argument is a value")
+        index = self.ids.get(id(node.definition))
+        if index is None:
+            raise _Unsupported("calls a definition the IR does not hold")
+        words = [argument for argument in node.arguments
+                 if isinstance(argument, str) and not isinstance(argument, Line)]
+        self.names.update(word for word in words if _PLAIN_NAME.fullmatch(word))
+        arguments = []
+        for argument in node.arguments:
+            if isinstance(argument, Line):
+                file = str(argument.file) if argument.file is not None else None
+                arguments.append({"kept": str(argument), "file": file})
+            elif isinstance(argument, str):
+                arguments.append({"words": argument, "tree": self.reading_of(argument)})
+            else:
+                arguments.append(self.tree(argument))
+        return {"call": index, "text": node.text, "arguments": arguments}
+
+    def reading_of(self, words: str):
+        """The tree `words` read as when run, or None when they are not an expression."""
+        before = set(self.names)
+        try:
+            return self.read(words.strip())
+        except _Unsupported:
+            self.names = before
+            return None
+
+
+def _is_literal(text: str) -> bool:
+    try:
+        ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return False
+    return True
