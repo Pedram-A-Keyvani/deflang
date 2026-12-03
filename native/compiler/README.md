@@ -27,6 +27,9 @@ C compiler (`cc`, or `$CC`). `$DEFLANG_NATIVE` names another compiler binary, an
   `joined with`, `sum of`, `largest of`, `smallest of`, `add`, `remove`,
   `contains`;
 - tables: `a new table`, `put`, `at`, `has`, `names of`, `over`;
+- input: `give name`, and `give 3 numbers` for a list;
+- the lines `argument is`, `comment is` and `indent`, in the program or a
+  library: the build reads the file as they say, and nothing is left to run;
 - the values: nothing, booleans, whole numbers of 64 bits, floats, texts, lists
   and tables.
 
@@ -46,6 +49,9 @@ the same:
 - inside a `for each`, a def that sets the loop's name and also gets what the loop
   goes through.
 
+`give` fails the build when the name is more than one word, and with a check on
+each item, as in `give 3 numbers positive`.
+
 It also fails where a line would need a variable that may not exist: `add` to a
 name first used inside a loop or on one branch, `remove` from a name no line
 before sets, and reading a loop's name after the loop when nothing set it before.
@@ -60,6 +66,9 @@ before sets, and reading a loop's name after the loop when nothing set it before
   not as it was when the def was called.
 - `numbers from` refuses to make a list of more than 100,000,000 numbers.
 - A build that fails says so in other words than the interpreter's error.
+- A setting that is wrong, such as `indent x`, fails the build; the interpreter
+  runs the lines before it first.
+- Input that is not UTF-8 stops the program with a shorter message.
 
 ## How it works
 
@@ -86,6 +95,8 @@ Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
                  | (add|sub|mul|div|lt|gt|le|ge|eq|range) SITE a b
                  | word NUMBER SITE COUNT, then COUNT expressions
                  | append V 0/1 (make the list first) SITE item
+                 | ask V SITE T (the name asked for)
+                 | askmany V THEM SITE COUNT T
                  | say a | set V a | each SITE V items step | if condition then otherwise
                  | call FUNCTION SITE COUNT, then COUNT expressions
 

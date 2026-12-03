@@ -181,7 +181,7 @@ class _Lower:
         return index
 
 
-def lower_program(execute) -> dict:
+def lower_program(execute, names_set=None) -> dict:
     """Lower definitions, entries, aliases, file settings, and runtime lines to IR v1."""
     lower = _Lower()
     definitions = [lower.definition(definition) for definition in execute.definitions]
@@ -193,7 +193,7 @@ def lower_program(execute) -> dict:
             entries[kind][name] = lower.entry(entry)
 
     # the bodies a compiler can read as trees; the others say why not
-    for index, body in lower_bodies(execute, dict(lower.lowered), lower.definition_ids, _value).items():
+    for index, body in lower_bodies(execute, dict(lower.lowered), lower.definition_ids, _value, names_set).items():
         lower.definitions[index]["tree"] = body
 
     # Reuse the reference kernel's conservative inverted index. Keeping candidate

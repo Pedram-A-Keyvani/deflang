@@ -9,6 +9,8 @@ pub enum Expression {
     Word(u64, u64, Vec<Expression>), // a library word's number, site, arguments
     Append(usize, bool, u64, Box<Expression>), // list variable, whether to make it, site, item
     Variable(usize),
+    Ask(usize, u64, u64),                 // variable, site, the name asked for
+    AskMany(usize, usize, u64, i64, u64), // variable, `them`, site, how many, the name
     Operate(u64, u64, Box<Expression>, Box<Expression>), // operation, site
     Say(Box<Expression>),
     Set(usize, Box<Expression>),
@@ -61,6 +63,8 @@ impl<'a> Words<'a> {
             "float" => Expression::Float(self.number()?),
             "text" => Expression::Text(self.number()?),
             "var" => Expression::Variable(self.number()?),
+            "ask" => Expression::Ask(self.number()?, self.number()?, self.number()?),
+            "askmany" => Expression::AskMany(self.number()?, self.number()?, self.number()?, self.number()?, self.number()?),
             "word" => {
                 let (code, site, count) = (self.number()?, self.number()?, self.number::<usize>()?);
                 let arguments = (0..count).map(|_| self.expression()).collect::<Result<_, _>>()?;

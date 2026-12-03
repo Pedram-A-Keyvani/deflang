@@ -217,7 +217,7 @@ pub fn tidy(f: f64) -> Result<Number, Fault> {
 
 /// parse_number: the number written in `text`, if it is one:
 /// `[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?`, spaces around it aside.
-fn written(text: &str) -> Option<Result<Number, Fault>> {
+pub fn written(text: &str) -> Option<Result<Number, Fault>> {
     let mut chars = text.trim_matches(space).chars().peekable();
     let mut plain = String::new();
     fn digits(chars: &mut std::iter::Peekable<std::str::Chars>, plain: &mut String) -> usize {

@@ -24,6 +24,9 @@ pub const HEAP: Kinds = TEXT | LIST | TABLE;
 /// What can be read from a list or table: anything a program can keep.
 pub const ANY: Kinds = NONE | BOOL | INT | FLOAT | HEAP;
 
+/// What a line of input can be: a number it reads as, or its text.
+pub const ASKED: Kinds = INT | FLOAT | TEXT;
+
 /// The kinds a library word gives (numbered as the runtime numbers them).
 pub fn word(code: u64, arguments: &[Kinds]) -> Kinds {
     if arguments.contains(&0) {
@@ -117,6 +120,7 @@ impl Types {
         fn calls(expression: &Expression, found: &mut Vec<usize>) {
             match expression {
                 Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => {}
+                Expression::Ask(..) | Expression::AskMany(..) => {}
                 Expression::Say(a) | Expression::Set(_, a) | Expression::Append(_, _, _, a) => calls(a, found),
                 Expression::Word(_, _, arguments) => arguments.iter().for_each(|argument| calls(argument, found)),
                 Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => {
@@ -220,6 +224,15 @@ impl Types {
             Expression::If(condition, then, otherwise) => {
                 of(self, condition, variables)?;
                 of(self, then, variables)? | of(self, otherwise, variables)?
+            }
+            Expression::Ask(number, _, _) => {
+                Self::set(variables, *number, ASKED, changed)?;
+                NONE
+            }
+            Expression::AskMany(number, them, ..) => {
+                Self::set(variables, *number, LIST, changed)?;
+                Self::set(variables, *them, LIST, changed)?;
+                NONE
             }
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;

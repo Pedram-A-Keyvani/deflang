@@ -2,6 +2,7 @@
 //! given and gives a value that is the receiver's.
 
 use std::cmp::Ordering;
+use std::io::Write;
 
 use crate::heap::*;
 use crate::python::*;
@@ -43,6 +44,8 @@ pub const JOIN: u64 = 33;
 pub const APPEND: u64 = 34;
 pub const REMOVE: u64 = 35;
 pub const LITERAL: u64 = 36;
+pub const ASK: u64 = 37;
+pub const ASK_MANY: u64 = 38;
 
 fn new_text(s: impl Into<String>) -> Value {
     text(s.into())
@@ -229,6 +232,26 @@ fn operate(op: u64, a: Value, b: Value) -> Result<Value, Fault> {
     }
 }
 
+/// input(prompt).strip(), as the number it reads as, if it is one.
+fn ask(prompt: &str) -> Result<Value, Fault> {
+    let mut out = std::io::stdout();
+    if out.write_all(prompt.as_bytes()).and_then(|_| out.flush()).is_err() {
+        std::process::exit(1);
+    }
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => Err(Fault::Raised("EOFError", "EOF when reading a line".into())),
+        Ok(_) => {
+            let line = line.trim_matches(space);
+            written(line).map(|number| number.map(Number::value)).unwrap_or_else(|| Ok(new_text(line)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(Fault::Raised("UnicodeDecodeError", "the input is not UTF-8".into()))
+        }
+        Err(error) => Err(Fault::Raised("OSError", error.to_string())),
+    }
+}
+
 pub fn word(code: u64, given: &[Value]) -> Result<Value, Fault> {
     let a = *given.first().unwrap_or(&Value::NOTHING);
     let b = *given.get(1).unwrap_or(&Value::NOTHING);
@@ -350,6 +373,14 @@ pub fn word(code: u64, given: &[Value]) -> Result<Value, Fault> {
             Value::NOTHING
         }
         LITERAL => list(given.iter().map(|item| kept(*item)).collect()),
+        ASK => ask(&format!("   {}? ", str_of(a)))?,
+        ASK_MANY => {
+            let mut items = Vec::new();
+            for n in 1..=a.x as i64 {
+                items.push(ask(&format!("   {} {n}? ", str_of(b)))?);
+            }
+            list(items)
+        }
         _ => unreachable!("no such word"),
     })
 }

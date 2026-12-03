@@ -22,9 +22,11 @@ import unicodedata
 from pathlib import Path
 
 from deflang.bodies import LineReader, Unsupported
+from deflang.definition import SLOT_REGEX
 from deflang.exception import DefException
 from deflang.execute import Execute
 from deflang.ir import _value, lower_program
+from deflang.values import parse_number
 
 # the Python bodies the runtime implements, as they are written: a library that
 # changes one is refused, not silently run with the old meaning
@@ -90,15 +92,35 @@ WORDS = {
                                              "    TEXT = TEXT[:-len(END)]",
                                              "return TEXT")),
     'A0 "A1" A2': ("join", ('return "".join(as_text(value) for value in a)',)),
+    # input
+    "give A0": ("give", (
+        "WORDS = A0.split(None, 2)",
+        "if len(WORDS) >= 2 and parse_number(WORDS[0]) is not None:",
+        "    COUNT, NAME = parse_number(WORDS[0]), WORDS[1]",
+        "    ITEMS = []",
+        "    for i in range(COUNT):",
+        '        INPUT = input(f"   {NAME} {i + 1}? ").strip()',
+        "        ITEMS.append(INPUT if parse_number(INPUT) is None else parse_number(INPUT))",
+        '    self["variables"][NAME] = ITEMS',
+        '    self["variables"]["them"] = ITEMS',
+        "    if len(WORDS) == 3:",
+        '        self.run(NAME + " each of them is " + WORDS[2])',
+        "    return None",
+        'INPUT = input(f"   {A0}? ").strip()',
+        'self["variables"][A0] = INPUT if parse_number(INPUT) is None else parse_number(INPUT)')),
 }
 # the words the runtime does, numbered as it numbers them
 NUMBERS = {"numbers": 10, "count": 12, "first": 13, "last": 14, "largest": 15, "smallest": 16, "sum": 17,
            "joined": 18, "item": 19, "contains": 20, "new table": 21, "put": 22, "at": 23, "has": 24,
            "names": 25, "over": 26, "words": 27, "upper": 28, "lower": 29, "starts": 30, "split": 31,
-           "without": 32, "join": 33, "remove": 35, "list": 36}
-WRITTEN = {"set", "if", "each", "means", "add to", "remove"}  # these get their words, not values
+           "without": 32, "join": 33, "remove": 35, "list": 36, "ask": 37, "ask many": 38}
+WRITTEN = {"set", "if", "each", "means", "add to", "remove", "give"}  # these get their words, not values
 # sha-256 of the `does` of `language def` that the compiler implements
 DEF_LANGUAGE = "bb8a214f31f73f1dd75a53c9731dfdc479703f1c1ef08bceb3a95c13f74d9ef4"
+# the statements that only set how their file is read, with what they do: the build has
+# done it, so nothing is left for the executable
+SETTINGS = {"argument": "set argument name to A0", "comment": "set comment marker to A0",
+            "indent": "set indent to A0"}
 _NAME = re.compile(r"[^\W\d]\w*")
 _SMALLEST, _LARGEST = -2 ** 63, 2 ** 63 - 1
 
@@ -135,7 +157,7 @@ def translate(program: Path) -> str:
     execute.program_dir = program.parent
     execute.compiling = True
     seen = _Seen(execute)
-    reader = LineReader(execute, None, seen, _value)
+    reader = LineReader(execute, None, seen, _value, _names_set)
     own, applied = [], 0  # own: the program's lines to run, (where, tree)
     for number, line in enumerate(program.read_text().splitlines(), start=1):
         execute._line_number = number
@@ -149,6 +171,8 @@ def translate(program: Path) -> str:
                 where = f"{program.name}:{number}"
                 if line[:1].isspace():
                     raise DefException(f"{where}: not compiled yet: an indented line: {line.strip()}")
+                if _setting(execute, line.strip()):
+                    continue
                 try:
                     own.append((where, reader.read(line.strip())))
                 except Unsupported as reason:
@@ -172,8 +196,9 @@ class _Seen:
 
 
 def _apply(execute, file: Path, text: str, number: int):
-    """Run a library's top-level line now, if it only says what words mean."""
-    if not text.strip():
+    """Run a library's top-level line now, if it only says what words mean; one that
+    only sets how the file is read has been done."""
+    if not text.strip() or _setting(execute, text.strip()):
         return
     try:
         node = execute._parser.parse(text.strip())
@@ -183,6 +208,17 @@ def _apply(execute, file: Path, text: str, number: int):
     if definition is None or _word(definition) != "means":
         raise DefException(f"{file}:{number}: not compiled yet: a library line that runs: {text.strip()}")
     node.evaluate(execute)
+
+
+def _setting(execute, line: str) -> bool:
+    """Whether `line` is one of SETTINGS, as the library writes it."""
+    for name, does in SETTINGS.items():
+        entry = execute.kernel["statement"].get(name)
+        if entry is None or entry.words is None or not entry.words.matches(line):
+            continue
+        body = [text.strip() for text in entry.does.lines() if text.strip()] if entry.reading and entry.does else []
+        return [SLOT_REGEX.sub(r"A\1", text) for text in body] == [does]
+    return False
 
 
 def _word(definition):
@@ -197,6 +233,23 @@ def _word(definition):
     return op
 
 
+def _several(words: str):
+    """(count, name, check) when `give`'s words ask for several values, or None."""
+    parts = words.split(None, 2)
+    count = parse_number(parts[0]) if len(parts) >= 2 else None
+    if count is None:
+        return None
+    return count, parts[1], parts[2] if len(parts) == 3 else None
+
+
+def _names_set(definition, words: list):
+    """The names a call to a native word sets from inside its words."""
+    several = _several(words[0]) if words and _word(definition) == "give" else None
+    if several is None:
+        return ()
+    return ("them", several[1]) if _NAME.fullmatch(several[1]) else ("them",)
+
+
 def _hex(text: str) -> str:
     return "x" + text.encode("utf-8").hex()
 
@@ -204,7 +257,7 @@ def _hex(text: str) -> str:
 class _Program:
     def __init__(self, execute, program: Path, called_by_lines: dict):
         self.execute, self.program = execute, program
-        ir = lower_program(execute)
+        ir = lower_program(execute, _names_set)
         records = ir["definition_records"]
         # the calls in a def's tree name definitions by their IR ids
         self.of_bodies = dict(zip(ir["program_definitions"], execute.definitions))
@@ -434,12 +487,27 @@ class _Function:
                 self.fail(where, f"{name!r} is removed from, and no line before sets it")
             return self.word("remove", self.site(node["text"]),
                              [item, f"var {self.slots[name]}", f"text {self.program.text(name)}"])
+        if op == "give":
+            return self.give(arguments[0]["words"], self.site(node["text"]), where)
         values = [self.value(argument, where) for argument in arguments]
         if op == "say":
             return f"say {values[0]}"
         if op in NUMBERS:
             return self.word(op, self.site(node["text"]), values)
         return " ".join([op, str(self.site(node["text"]))] + values)
+
+    def give(self, words: str, site: int, where: str) -> str:
+        """`give A0`, which reads one value into the name A0, or with a number in front
+        that many into a list, named by the next word and `them`."""
+        several = _several(words)
+        if several is None:
+            return f"ask {self.write(words, where)} {site} {self.program.text(words)}"
+        count, name, check = several
+        if check is not None:
+            self.fail(where, f"`give` with a check on each item: {check!r}")
+        if not isinstance(count, int) or not _SMALLEST <= count <= _LARGEST:
+            self.fail(where, f"`give` of {words.split()[0]} items")
+        return f"askmany {self.write(name, where)} {self.write('them', where)} {site} {count} {self.program.text(name)}"
 
     @staticmethod
     def word(op: str, site: int, values: list) -> str:

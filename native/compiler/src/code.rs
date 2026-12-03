@@ -32,6 +32,8 @@ const ERROR: i64 = 8;
 // library words the code asks for itself, as the runtime numbers them
 const APPEND: u64 = 34;
 const LITERAL: u64 = 36;
+const ASK: u64 = 37;
+const ASK_MANY: u64 = 38;
 
 /// Calls inside calls before a program is taken never to finish.
 const DEEPEST: i64 = 10_000;
@@ -312,6 +314,15 @@ impl Writer<'_, '_> {
         Triple(value.0, x, value.2, value.3)
     }
 
+    /// One of the program's texts, which are never freed.
+    fn text(&mut self, index: u64) -> Triple {
+        let global = self.module.declare_data_in_func(self.texts, self.builder.func);
+        let pointer = self.module.target_config().pointer_type();
+        let address = self.builder.ins().symbol_value(pointer, global);
+        let x = self.builder.ins().load(WORD, MemFlagsData::trusted(), address, 8 * index as i32);
+        self.assemble(kind::TEXT, None, x, None)
+    }
+
     /// A reference to what variable `number` holds.
     fn read(&mut self, number: usize) -> Result<Triple, String> {
         let slots = self.variable(number)?;
@@ -562,14 +573,26 @@ impl Writer<'_, '_> {
             Expression::Bool(b) => self.triple(BOOL, *b as i64),
             Expression::Int(n) => self.triple(INT, *n),
             Expression::Float(bits) => self.triple(FLOAT, *bits),
-            Expression::Text(index) => {
-                let global = self.module.declare_data_in_func(self.texts, self.builder.func);
-                let pointer = self.module.target_config().pointer_type();
-                let address = self.builder.ins().symbol_value(pointer, global);
-                let x = self.builder.ins().load(WORD, MemFlagsData::trusted(), address, 8 * *index as i32);
-                self.assemble(kind::TEXT, None, x, None)
-            }
+            Expression::Text(index) => self.text(*index),
             Expression::Variable(number) => self.read(*number)?,
+            Expression::Ask(number, site, name) => {
+                let name = self.text(*name);
+                let value = self.word(ASK, *site, &[name], kind::ASKED);
+                self.assign(*number, value)?;
+                self.triple(NONE, 0)
+            }
+            Expression::AskMany(number, them, site, count, name) => {
+                let name = self.text(*name);
+                let count = self.triple(INT, *count);
+                let list = self.word(ASK_MANY, *site, &[count, name], kind::LIST);
+                // the two names are for the same list
+                if them != number {
+                    self.retain(list);
+                    self.assign(*them, list)?;
+                }
+                self.assign(*number, list)?;
+                self.triple(NONE, 0)
+            }
             Expression::Set(number, value) => {
                 let value = self.expression(value)?;
                 let value = self.keep(value);
@@ -809,7 +832,8 @@ impl Writer<'_, '_> {
     /// The kinds of an expression not yet written, in this instance.
     fn kinds_of(&self, expression: &Expression) -> Result<Kinds, String> {
         Ok(match expression {
-            Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..) => kind::NONE,
+            Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..)
+            | Expression::Ask(..) | Expression::AskMany(..) => kind::NONE,
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
                 kind::word(*code, &kinds)

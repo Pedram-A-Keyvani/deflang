@@ -36,21 +36,23 @@ class Unsupported(Exception):
 class LineReader:
     """Reads lines run one after another in one set of variables, as a program's lines
     are, each with the definitions there are when it is read. Calls in its trees name
-    what `ids.get(id(definition))` gives."""
+    what `ids.get(id(definition))` gives. `names_set(definition, words)` gives the names
+    a call sets besides a word that is a name itself, which only its compiler knows."""
 
-    def __init__(self, execute, file, ids, value):
+    def __init__(self, execute, file, ids, value, names_set=None):
         self._body = _Body.__new__(_Body)
         self._body.execute, self._body.file, self._body.ids, self._body.value = execute, file, ids, value
-        self._body.names, self._body.reading = set(), set()
+        self._body.names, self._body.reading, self._body.names_set = set(), set(), names_set
 
     def read(self, line: str) -> dict:
         """The tree of `line`. Raises Unsupported, saying why."""
         return self._body.read(line)
 
 
-def lower_bodies(execute, definitions, ids: dict, value) -> dict:
+def lower_bodies(execute, definitions, ids: dict, value, names_set=None) -> dict:
     """{id: record} for the def-language definitions among `definitions` ({id: Definition}).
-    `ids` maps id(Definition) to its id; `value` makes a literal JSON-compatible."""
+    `ids` maps id(Definition) to its id; `value` makes a literal JSON-compatible;
+    `names_set` is as for LineReader."""
     entry = execute.kernel["language"].get("def")
     if entry is None or entry.does is None:
         return {}
@@ -61,7 +63,7 @@ def lower_bodies(execute, definitions, ids: dict, value) -> dict:
         if definition.language != "def" or not definition.body:
             continue
         try:
-            record = {"lines": _Body(execute, definition, ids, value).lines()}
+            record = {"lines": _Body(execute, definition, ids, value, names_set).lines()}
         except Unsupported as reason:
             record = {"unsupported": reason.args[0]}
         record["language"] = meaning
@@ -85,7 +87,7 @@ def _reading(execute, file, names, acting):
 
 
 class _Body:
-    def __init__(self, execute, definition, ids, value):
+    def __init__(self, execute, definition, ids, value, names_set=None):
         if definition.hooks:
             raise Unsupported("it has hooks")
         if not definition.reads_values:
@@ -102,6 +104,7 @@ class _Body:
             raise Unsupported("its patterns take different numbers of arguments")
         self.names = {f"{prefix}{number}" for number in range(arguments)}
         self.reading = set()  # the words being read as an expression
+        self.names_set = names_set
 
     def lines(self) -> list:
         found = []
@@ -161,6 +164,8 @@ class _Body:
         words = [argument for argument in node.arguments
                  if isinstance(argument, str) and not isinstance(argument, Line)]
         self.names.update(word for word in words if _PLAIN_NAME.fullmatch(word))
+        if self.names_set is not None:
+            self.names.update(self.names_set(node.definition, words))
         arguments = []
         for argument in node.arguments:
             if isinstance(argument, Line):
