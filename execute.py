@@ -987,12 +987,13 @@ class Execute:
 
     # ------------------------------------------------------------ used by the tree and by def bodies
 
-    def call(self, definition: Definition, arguments: list, text: str):
-        """Run a definition, with the `call` cycle's hooks around it."""
+    def call(self, definition: Definition, arguments: list, text: str, places: Optional[dict] = None):
+        """Run a definition, with the `call` cycle's hooks around it. `places` says
+        which arguments were written as a variable: {number: (variables, name)}."""
         if self._in_hook or not self._has_hooks("call", definition):
-            return self._call(definition, arguments, text)  # no listener, or a hook body
+            return self._call(definition, arguments, text, places)  # no listener, or a hook body
         with self.cycle("call", text=text, definition=definition, arguments=arguments):
-            return self._call(definition, arguments, text)
+            return self._call(definition, arguments, text, places)
 
     @staticmethod
     def _has_local_hook(name: str, definition) -> bool:
@@ -1062,7 +1063,7 @@ class Execute:
         finally:
             self._in_hook -= 1
 
-    def _call(self, definition: Definition, arguments: list, text: str):
+    def _call(self, definition: Definition, arguments: list, text: str, places: Optional[dict] = None):
         """A Python body itself; another language's body by that language's `does`, which
         acts on it (self["entry"]: its body, its values, ...). The definition's value is
         what that `does` gives, or else the body it leaves."""
@@ -1076,8 +1077,8 @@ class Execute:
             if self._has_hooks("body", definition) and not self._in_hook:
                 with self.cycle("body", text=text, definition=definition, file=definition.file,
                                 variables=self._variables, body="\n".join(definition.lines())):
-                    return self._body(definition, arguments, text)
-            return self._body(definition, arguments, text)
+                    return self._body(definition, arguments, text, places)
+            return self._body(definition, arguments, text, places)
         except DefException:
             raise
         except RecursionError:
@@ -1087,7 +1088,7 @@ class Execute:
         finally:
             self._answers, self._call_indent, self._scope_base, self._scope_levels = outer
 
-    def _body(self, definition: Definition, arguments: list, text: str):
+    def _body(self, definition: Definition, arguments: list, text: str, places: Optional[dict] = None):
         """Run a prepared language body under the one def-lang kernel."""
         if adapter := self.body_adapters.get(definition.language):
             prepared = self._prepared_body(definition, adapter)
@@ -1104,7 +1105,7 @@ class Execute:
         acts_on = {"definition": definition, "template": template, "values": arguments, "fill": fill,
                    "body": fill(template, [as_text(value) for value in arguments]),
                    "as written": not definition.reads_values, "in place": definition.in_place,
-                   "argument": self._place(definition.file)["argument"]}
+                   "argument": self._place(definition.file)["argument"], "places": places or {}}
         result = self._do(entry, acts_on)
         return acts_on["body"] if result is None else result
 

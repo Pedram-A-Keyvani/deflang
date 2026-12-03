@@ -182,10 +182,16 @@ there is no `applies to`:
 
 | Kind | Stands | Acts | On |
 |---|---|---|---|
-| language | at the start of a definition | when the definition runs | `definition`, `template`, `values`, `fill`, `body` |
+| language | at the start of a definition | when the definition runs | `definition`, `template`, `values`, `fill`, `body`, `places` |
 | flag | in brackets after the language | when the definition is made, before its pattern is read | `definition`, and the flag's words |
 | modifier | in front of a line | after a definition is made, or before the rest of a name line runs | `definition`, or `name` |
 | statement | a whole line, by its `words` | when the line is read | its words: `A0`, `A1`, … |
+
+`places` says which arguments of a call were written as a variable, as `x` is in
+`increase x by 3`, and not `3` or `x + 1`. The kernel decides nothing with it: a
+language that wants its argument name to be that variable links them with
+`self["variables"].link(NAME, PLACE)`, and whatever word then sets the name sets
+the caller's variable. `def` does that. Python and other adapters receive values.
 
 An entry's `does` in `def` is a list of commands with no subject (`allow only in the
 file`), acting on that same `self["entry"]`. The `entry` library holds its Python:

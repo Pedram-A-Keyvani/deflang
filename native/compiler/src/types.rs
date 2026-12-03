@@ -201,6 +201,14 @@ impl Types {
                         self.instances.len() - 1
                     }
                 };
+                // a variable given to a def that sets that argument gets what it leaves
+                let body = &program.functions[*function];
+                for (position, argument) in arguments.iter().enumerate() {
+                    if let (true, Expression::Variable(variable)) = (body.writes[position], argument) {
+                        let kinds = self.instances[number].variables[position];
+                        Self::set(variables, *variable, kinds, changed)?;
+                    }
+                }
                 self.instances[number].result
             }
         })

@@ -137,7 +137,8 @@ Each stage ends with a check that decides whether the next one starts.
    1,000,000 iterations runs without Python, within 3 times the hand-written Rust
    body (about 2 ms), and passes the differential test.
 5. **Kernel behavior.** Variables, scopes, hooks, errors, and the concurrency
-   requirements, with one program that mixes Rust and Go bodies.
+   requirements, with one program that mixes Rust and Go bodies. Memory comes
+   first: [NATIVE-MEMORY.md](NATIVE-MEMORY.md).
 6. **Libraries and dynamic features.** Native library words, then behavior added
    while running. That needs phrase matching in the runtime that agrees with
    Python's regular expressions, or a mode the build names explicitly.

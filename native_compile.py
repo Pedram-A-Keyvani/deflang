@@ -42,7 +42,7 @@ WORDS = {
                                         "STEP = 1 if END >= START else -1",
                                         "return list(range(START, END + STEP, STEP))")),
     "say A0": ("say", ("self.say(A0)",)),
-    "A0 is A1": ("set", ('self["variables"][A0] = self.run(A1)',)),
+    "A0 is A1": ("set", ('self["variables"][A0] = kept(self.run(A1))',)),
     "A0 if A1 otherwise A2": ("if", ("return self.run(A0) if self.run(A1) else self.run(A2)",)),
     "for each A0 in A1 : A2": ("each", ("for ITEM in self.run(A1):", '    self["variables"][A0] = ITEM',
                                         "    self.run(A2)")),
@@ -50,7 +50,7 @@ WORDS = {
 }
 WRITTEN = {"set", "if", "each", "means"}  # these get their words, not values
 # sha-256 of the `does` of `language def` that the compiler implements
-DEF_LANGUAGE = "3d056c881f703a2aa5da4af489c7c80b10aad79466549eace4c938e5ad6339ed"
+DEF_LANGUAGE = "bb8a214f31f73f1dd75a53c9731dfdc479703f1c1ef08bceb3a95c13f74d9ef4"
 _NAME = re.compile(r"[^\W\d]\w*")
 _SMALLEST, _LARGEST = -2 ** 63, 2 ** 63 - 1
 
@@ -170,9 +170,10 @@ class _Program:
     def write(self, lines: list) -> str:
         main = _Function(self, self.of_lines, None, self.program.name, [])
         main_code = [main.expression(tree, where) for where, tree in lines]
-        functions = []
+        functions = []  # (the _Function, its lines)
         while len(functions) < len(self.waiting):
             functions.append(self._function(*self.waiting[len(functions)]))
+        _follow_writes(main, [function for function, _ in functions])
         out = ["texts", str(len(self.texts))]
         for text in self.texts:
             number = parse_number(text)
@@ -187,7 +188,7 @@ class _Program:
         for segments in self.sites:
             out.append(" ".join([str(len(segments))] + [
                 f"p {part}" if isinstance(part, int) else f"t {_hex(part)}" for part in segments]))
-        out += ["functions", str(len(functions))] + functions
+        out += ["functions", str(len(functions))] + [function.code(code) for function, code in functions]
         out.append(main.code(main_code))
         return "\n".join(out) + "\n"
 
@@ -198,7 +199,7 @@ class _Program:
             self.waiting.append((definition, where))
         return self.functions[id(definition)]
 
-    def _function(self, definition, where: str) -> str:
+    def _function(self, definition, where: str) -> tuple:
         name = f"`{definition.source}`" + (f" ({definition.file})" if definition.file else "")
         body = self.bodies.get(id(definition))
         if body is None or "unsupported" in body:
@@ -209,10 +210,30 @@ class _Program:
         prefix = self.execute._place(definition.file)["argument"]
         parameters = [f"{prefix}{n}" for n in range(len(definition.patterns[0].groupindex))]
         function = _Function(self, self.of_bodies, definition.file, name, parameters)
-        return function.code([function.expression(line["tree"], name) for line in body["lines"]])
+        return function, [function.expression(line["tree"], name) for line in body["lines"]]
 
     def text(self, text: str) -> int:
         return self.texts.setdefault(text, len(self.texts))
+
+
+def _follow_writes(main, functions: list):
+    """Which arguments each function sets, itself or through a def it hands them to:
+    an argument written as a variable is that variable, so the caller's is set too."""
+    changed = True
+    while changed:
+        changed = False
+        for function in functions:
+            for called, slots, _ in function.calls:
+                for position in functions[called].writes:
+                    slot = slots[position]
+                    if slot is not None and slot < len(function.parameters) and slot not in function.writes:
+                        function.writes.add(slot)
+                        changed = True
+    for function in [main, *functions]:
+        for called, slots, where in function.calls:
+            if any(slots[position] is not None and slots.count(slots[position]) > 1
+                   for position in functions[called].writes):
+                function.fail(where, "one variable given twice to a def that sets it")
 
 
 def _bits(number: float) -> int:
@@ -229,9 +250,12 @@ class _Function:
         self.slots = {parameter: n for n, parameter in enumerate(parameters)}
         self.set = set(parameters)  # set on every way here
         self.maybe = set(parameters)  # set on some way here
+        self.writes = set()  # the parameters it sets
+        self.calls = []  # (function, for each argument its variable or None, where)
 
     def code(self, lines: list) -> str:
-        return " ".join([str(len(self.parameters)), str(len(self.slots)), str(len(lines))] + lines)
+        writes = ["1" if number in self.writes else "0" for number in range(len(self.parameters))]
+        return " ".join([str(len(self.parameters))] + writes + [str(len(self.slots)), str(len(lines))] + lines)
 
     def fail(self, where: str, why: str):
         raise DefException(f"{where}: not compiled yet: {why}")
@@ -279,6 +303,7 @@ class _Function:
         if definition.language == "def":
             values = [self.value(argument, where) for argument in arguments]
             function = self.program.function(definition, where)
+            self.calls.append((function, [int(value[4:]) if value.startswith("var ") else None for value in values], where))
             return " ".join(["call", str(function), str(self.site(node["text"])), str(len(values))] + values)
         op = _word(definition)
         if op is None or op == "means":
@@ -331,7 +356,10 @@ class _Function:
             self.fail(where, f"setting the shared variable {name!r}")
         self.set.add(name)
         self.maybe.add(name)
-        return self.slots.setdefault(name, len(self.slots))
+        slot = self.slots.setdefault(name, len(self.slots))
+        if slot < len(self.parameters):
+            self.writes.add(slot)
+        return slot
 
     def read(self, name: str, where: str) -> str:
         if name in self.set:

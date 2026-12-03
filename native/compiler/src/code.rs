@@ -3,7 +3,8 @@
 //! A value is three words (tag, x, y; see the runtime). Where only one kind is
 //! possible (types.rs), the tag is not kept, and y only for a range. A function
 //! takes how deep the calls are and its arguments, and gives one value; one tagged
-//! ERROR goes straight back up.
+//! ERROR goes straight back up. A function that sets arguments also takes where to
+//! leave them, and its caller puts them back in the variables it gave.
 
 use std::collections::HashMap;
 
@@ -108,7 +109,8 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
     let types = Types::infer(program)?;
     let mut functions = Vec::new();
     for (number, instance) in types.instances.iter().enumerate() {
-        let takes = 1 + instance.parameters.iter().map(|kinds| passed(*kinds)).sum::<usize>();
+        let writes = program.functions[instance.function].writes.contains(&true);
+        let takes = 1 + instance.parameters.iter().map(|kinds| passed(*kinds)).sum::<usize>() + writes as usize;
         let signature = signature(&module, takes, returned(instance.result));
         let id = module.declare_function(&format!("dl_def_{number}"), Linkage::Local, &signature).map_err(error)?;
         functions.push((id, signature));
@@ -139,7 +141,7 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut shared);
             let mut writer = Writer { module: &mut module, builder, runtime: &runtime, types: &types, program, functions: &ids, instance,
-                                      imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), depth: None, gives: instance.result, is_main };
+                                      imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), depth: None, gives: instance.result, back: None, is_main };
             if is_main {
                 writer.main(body, tables, program.tables.len())?;
             } else {
@@ -180,6 +182,7 @@ struct Writer<'a, 'b> {
     parameters: Vec<Triple>, // as the call gave them: errors show these
     depth: Option<Value>,
     gives: Kinds, // what the function being written returns
+    back: Option<Value>, // where it leaves the arguments it sets
     is_main: bool,
 }
 
@@ -326,6 +329,9 @@ impl Writer<'_, '_> {
                 let value = self.assemble(*kinds, tag, x, y);
                 self.parameters.push(value);
             }
+            if body.writes.contains(&true) {
+                self.back = Some(word());
+            }
         }
         for number in 0..body.variables {
             let slots = self.slots(self.instance.variables[number]);
@@ -360,6 +366,15 @@ impl Writer<'_, '_> {
                 self.store(result, value);
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);
+            }
+        }
+        if let Some(back) = self.back {
+            for (number, _) in body.writes.iter().enumerate().filter(|(_, writes)| **writes) {
+                let slots = self.variable(number)?;
+                let value = self.load(slots);
+                for (part, word) in [value.0, value.1, value.2].into_iter().enumerate() {
+                    self.builder.ins().store(MemFlagsData::trusted(), word, back, (24 * number + 8 * part) as i32);
+                }
             }
         }
         let value = self.load(result);
@@ -475,7 +490,14 @@ impl Writer<'_, '_> {
                 self.triple(NONE, 0)
             }
             Expression::Call(function, site, arguments) => {
-                let values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
+                let mut values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
+                // a variable is read when the call is made: a later argument may set it
+                for (value, argument) in values.iter_mut().zip(arguments) {
+                    if let Expression::Variable(number) = argument {
+                        let slots = self.variable(*number)?;
+                        *value = self.load(slots);
+                    }
+                }
                 let depth = match self.depth {
                     Some(depth) => depth,
                     None => self.constant(0),
@@ -506,6 +528,8 @@ impl Writer<'_, '_> {
                     }
                 }
                 let result = self.types.instances[number].result;
+                let back = body.writes.contains(&true).then(|| self.spill(&values));
+                given.extend(back);
                 let gave = self.call(self.functions[number], &given);
                 let y = match gave.get(2) {
                     Some(y) => *y,
@@ -513,6 +537,20 @@ impl Writer<'_, '_> {
                 };
                 let value = Triple(gave[0], gave[1], y, result);
                 self.check(value);
+                if let Some(back) = back {
+                    let types = self.types;
+                    for (position, argument) in arguments.iter().enumerate() {
+                        if let (true, Expression::Variable(variable)) = (body.writes[position], argument) {
+                            let words: Vec<Value> = (0..3)
+                                .map(|part| self.builder.ins().load(WORD, MemFlagsData::trusted(), back, (24 * position + 8 * part) as i32))
+                                .collect();
+                            let kinds = types.instances[number].variables[position];
+                            let left = self.assemble(kinds, has_tag(kinds).then_some(words[0]), words[1], Some(words[2]));
+                            let slots = self.variable(*variable)?;
+                            self.store(slots, left);
+                        }
+                    }
+                }
                 // the tag is no longer needed where there is one kind
                 self.assemble(result, has_tag(result).then_some(value.0), value.1, Some(value.2))
             }

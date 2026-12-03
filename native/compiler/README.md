@@ -27,6 +27,10 @@ Anything else fails the build and says where. The words above are written again
 here, in Rust; `native_compile.py` refuses a library whose Python body of one
 differs from the one the runtime follows.
 
+An argument written as a variable is that variable, as in the interpreter: a def
+that sets it sets the caller's. The same variable given twice to a def that sets
+one of them fails the build.
+
 ## Differences from the interpreter
 
 - A whole number beyond 64 bits stops the program with an `OverflowError`. So does
@@ -54,7 +58,8 @@ Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
     sites N        N times: COUNT, then COUNT times (t HEX | p ARGUMENT)
     functions N    N functions
     FUNCTION       the program's lines
-    FUNCTION   =   ARGUMENTS VARIABLES LINES, then LINES expressions
+    FUNCTION   =   ARGUMENTS, then for each 0/1 (the def sets it), VARIABLES LINES,
+                   then LINES expressions
     expression =   none | bool 0/1 | int N | float BITS | text T | var V
                  | (add|sub|mul|div|lt|gt|le|ge|eq|range) SITE a b
                  | say a | set V a | each SITE V items step | if condition then otherwise

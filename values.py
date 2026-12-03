@@ -1,4 +1,5 @@
 """Helpers for def-lang values. They are also available inside def bodies."""
+import copy
 import re
 from collections.abc import MutableMapping
 from typing import Optional
@@ -21,6 +22,12 @@ class Line(str):
         line = super().__new__(cls, text)
         line.file = file
         return line
+
+
+def kept(value):
+    """What a word that keeps a value (`is`, `add ... to`) keeps: a list or table of
+    its own, copied now. A word that only names a value keeps nothing and passes it on."""
+    return copy.deepcopy(value) if isinstance(value, (list, dict)) else value
 
 
 def parse_number(text: str):
@@ -91,6 +98,12 @@ class Variables(MutableMapping):
         self.names = place["names"]
         self.shared = shared
         self.own = own
+        self.links = {}  # names that are a variable elsewhere: {name: (Variables, name)}
+
+    def link(self, name, place: tuple):
+        """From here on, `name` is the variable at `place`, a (Variables, name):
+        reading it and setting it read and set that one."""
+        self.links[name] = place
 
     def _key(self, name):
         """The shared variable `name` means in this file, or None."""
@@ -99,6 +112,9 @@ class Variables(MutableMapping):
         return self.names.get(name)
 
     def __getitem__(self, name):
+        if name in self.links:
+            other, there = self.links[name]
+            return other[there]
         if self.own is not None and name in self.own:
             return self.own[name]
         if (key := self._key(name)) is not None:
@@ -106,7 +122,10 @@ class Variables(MutableMapping):
         return self.mine[name]
 
     def __setitem__(self, name, value):
-        if (key := self._key(name)) is not None:
+        if name in self.links:
+            other, there = self.links[name]
+            other[there] = value
+        elif (key := self._key(name)) is not None:
             self.shared[key] = value
         elif self.own is not None:
             self.own[name] = value
@@ -114,6 +133,10 @@ class Variables(MutableMapping):
             self.mine[name] = value
 
     def __delitem__(self, name):
+        if self.links.pop(name, None) is not None:
+            if self.own is not None:
+                self.own.pop(name, None)  # only the name goes, not the variable it was
+            return
         if self.own is not None and name in self.own:
             del self.own[name]
         elif (key := self._key(name)) is not None:
@@ -123,7 +146,8 @@ class Variables(MutableMapping):
 
     def _all(self) -> dict:
         used = {n: self.shared[k] for n, k in self.names.items() if k in self.shared}
-        return {**self.mine, **used, **(self.own or {})}
+        linked = {n: other[there] for n, (other, there) in self.links.items() if there in other}
+        return {**self.mine, **used, **(self.own or {}), **linked}
 
     def __iter__(self):
         return iter(self._all())

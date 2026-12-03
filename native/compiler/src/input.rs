@@ -17,6 +17,8 @@ pub enum Expression {
 
 pub struct Function {
     pub parameters: usize,
+    /// For each parameter, whether the def sets it: then the caller's variable is set.
+    pub writes: Vec<bool>,
     pub variables: usize,
     pub lines: Vec<Expression>,
 }
@@ -73,9 +75,11 @@ impl<'a> Words<'a> {
     }
 
     fn function(&mut self) -> Result<Function, String> {
-        let (parameters, variables, count) = (self.number()?, self.number()?, self.number::<usize>()?);
+        let parameters: usize = self.number()?;
+        let writes = (0..parameters).map(|_| Ok(self.number::<u8>()? != 0)).collect::<Result<_, String>>()?;
+        let (variables, count) = (self.number()?, self.number::<usize>()?);
         let lines = (0..count).map(|_| self.expression()).collect::<Result<_, _>>()?;
-        Ok(Function { parameters, variables, lines })
+        Ok(Function { parameters, writes, variables, lines })
     }
 }
 

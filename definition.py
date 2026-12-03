@@ -24,7 +24,7 @@ from functools import cached_property
 from typing import Callable, Iterable, List, Optional
 
 from deflang.exception import DefException
-from deflang.values import Code, Line, as_text, number, parse_number, as_code
+from deflang.values import Code, Line, as_text, number, parse_number, as_code, kept
 
 # where argument N goes in a def-lang body line
 _SLOT = "{}"
@@ -266,6 +266,7 @@ class Definition:
                 "ast": ast,
                 "number": number,
                 "parse_number": parse_number,
+                "kept": kept,
                 "as_code": as_code,
                 "as_text": as_text,
                 "Code": Code,

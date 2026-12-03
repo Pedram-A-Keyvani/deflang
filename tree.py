@@ -44,7 +44,11 @@ class Call:
 
     def evaluate(self, engine: "Execute"):
         values = [argument if isinstance(argument, str) else argument.evaluate(engine) for argument in self.arguments]
-        return engine.call(self.definition, values, self.text)
+        # where an argument was written as a variable: the definition's language may
+        # make its own name for it that variable (self["entry"]["places"])
+        places = {number: (engine._variables, argument.name) for number, argument in enumerate(self.arguments)
+                  if isinstance(argument, Name) and argument.name in engine._variables}
+        return engine.call(self.definition, values, self.text, places)
 
 
 Node = Union[Literal, Name, Call]
