@@ -44,8 +44,11 @@ pub fn word(code: u64, arguments: &[Kinds]) -> Kinds {
         15..=17 => INT | FLOAT,
         // joined with, upper and lower case, without, joining
         18 | 28 | 29 | 32 | 33 => TEXT,
-        // contains, has, starts with
-        20 | 24 | 30 => BOOL,
+        // contains, has, starts with, both, either, not
+        20 | 24 | 30 | 39..=41 => BOOL,
+        // rounded, and to a number of places
+        42 => INT,
+        43 => INT | FLOAT,
         // a new table, over
         21 | 26 => TABLE,
         // put, remove

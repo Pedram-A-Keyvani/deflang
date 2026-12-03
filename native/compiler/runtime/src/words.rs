@@ -46,6 +46,11 @@ pub const REMOVE: u64 = 35;
 pub const LITERAL: u64 = 36;
 pub const ASK: u64 = 37;
 pub const ASK_MANY: u64 = 38;
+pub const BOTH: u64 = 39;
+pub const EITHER: u64 = 40;
+pub const NOT: u64 = 41;
+pub const ROUNDED: u64 = 42;
+pub const ROUNDED_TO: u64 = 43;
 
 fn new_text(s: impl Into<String>) -> Value {
     text(s.into())
@@ -232,6 +237,97 @@ fn operate(op: u64, a: Value, b: Value) -> Result<Value, Fault> {
     }
 }
 
+/// round(x): the nearest whole number, the even one when two are as near.
+fn rounded(x: Number) -> Result<Value, Fault> {
+    Ok(match x {
+        Number::Int(i) => Value::int(i),
+        Number::Float(f) if f.is_nan() => return Err(Fault::Raised("ValueError", "cannot convert float NaN to integer".into())),
+        Number::Float(f) if f.is_infinite() => {
+            return Err(Fault::Raised("OverflowError", "cannot convert float infinity to integer".into()))
+        }
+        Number::Float(f) => tidy(f.round_ties_even())?.value(),
+    })
+}
+
+/// The decimal digits after the point in the exact value of a float with a fraction:
+/// as many as the binary digits it has after the point.
+fn decimals(f: f64) -> i64 {
+    let bits = f.to_bits();
+    let (exponent, fraction) = ((bits >> 52 & 0x7ff) as i64, bits & ((1 << 52) - 1));
+    let (whole, power) = if exponent == 0 { (fraction, -1074) } else { (fraction | 1 << 52, exponent - 1075) };
+    -(power + i64::from(whole.trailing_zeros()))
+}
+
+/// A float with a fraction, written with `places` decimal places, from its exact
+/// value; halfway between two, the one whose last digit is even.
+fn with_places(f: f64, places: usize) -> String {
+    if decimals(f) != places as i64 + 1 {
+        return format!("{:.*}", places, f); // not halfway: Rust rounds to the nearer one
+    }
+    let mut digits = format!("{:.*}", places + 1, f).into_bytes(); // all of them
+    digits.pop(); // the 5
+    if digits.last() == Some(&b'.') {
+        digits.pop();
+    }
+    if digits.last().is_some_and(|last| last % 2 == 1) {
+        let mut at = digits.len();
+        loop {
+            if at == 0 || !(digits[at - 1].is_ascii_digit() || digits[at - 1] == b'.') {
+                digits.insert(at, b'1'); // before the first digit
+                break;
+            }
+            at -= 1;
+            match digits[at] {
+                b'.' => {}
+                b'9' => digits[at] = b'0',
+                _ => {
+                    digits[at] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8(digits).expect("digits")
+}
+
+/// number(round(x, places)): to that many decimal places, or with fewer than none
+/// to tens, hundreds and so on. A float is rounded as its exact binary value is.
+fn rounded_to(x: Number, places: Number) -> Result<Value, Fault> {
+    let Number::Int(places) = places else {
+        return Err(type_error("'float' object cannot be interpreted as an integer"));
+    };
+    // the size of the step rounded to, when it is tens or more
+    let step = (places < 0).then(|| 10i128.checked_pow(u32::try_from(places.unsigned_abs()).unwrap_or(u32::MAX)));
+    Ok(match x {
+        Number::Int(i) => match step {
+            None => Value::int(i),
+            Some(None) => Value::int(0),
+            Some(Some(step)) => {
+                let (mut steps, rest) = ((i as i128).div_euclid(step), (i as i128).rem_euclid(step));
+                if rest > step - rest || (rest == step - rest && steps % 2 != 0) {
+                    steps += 1;
+                }
+                Value::int(i64::try_from(steps * step).map_err(|_| overflow())?)
+            }
+        },
+        // nothing to round, or more places than any float has
+        Number::Float(f) if !f.is_finite() || places > 323 => Value::float(f),
+        // a float that is left one by `number` has a fraction, so it is below 2^53
+        Number::Float(f) => match step {
+            None => tidy(with_places(f, places as usize).parse().expect("a float"))?.value(),
+            Some(step) => {
+                let whole = f.abs().trunc() as i128;
+                let steps = match step {
+                    // the fraction puts what is halfway over it
+                    Some(step) => (whole / step + i128::from(whole % step >= step - step / 2)) * step,
+                    None => 0,
+                };
+                Value::int(if f < 0.0 { -steps } else { steps } as i64)
+            }
+        },
+    })
+}
+
 /// input(prompt).strip(), as the number it reads as, if it is one.
 fn ask(prompt: &str) -> Result<Value, Fault> {
     let mut out = std::io::stdout();
@@ -257,6 +353,14 @@ pub fn word(code: u64, given: &[Value]) -> Result<Value, Fault> {
     let b = *given.get(1).unwrap_or(&Value::NOTHING);
     Ok(match code {
         ADD..=NUMBERS => operate(code, a, b)?,
+        BOTH => Value::boolean(truth(a) && truth(b)),
+        EITHER => Value::boolean(truth(a) || truth(b)),
+        NOT => Value::boolean(!truth(a)),
+        ROUNDED => rounded(number(a)?)?,
+        ROUNDED_TO => {
+            let x = number(a)?;
+            rounded_to(x, number(b)?)?
+        }
         KEEP => kept(a),
         COUNT => Value::int(length(a)?),
         FIRST => subscript(a, Number::Int(0))?,

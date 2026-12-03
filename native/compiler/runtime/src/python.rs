@@ -65,7 +65,37 @@ pub fn repr_text(text: &str) -> String {
     out
 }
 
-/// A float as Python's repr writes it: both give the shortest digits that read back.
+/// `{:e}` of a float, as Python picks the digits. Both give the shortest that read
+/// back; when the float is exactly halfway between two of those, Rust takes the
+/// upper one and Python the one whose last digit is even.
+fn shortest(f: f64) -> String {
+    let short = format!("{:e}", f);
+    let (mantissa, exponent) = short.split_once('e').unwrap();
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    // halfway needs digits no further apart than the floats are: 15 of them or more
+    if digits < 15 || mantissa.bytes().last().is_some_and(|last| last % 2 == 0) {
+        return short;
+    }
+    let longer = format!("{:.*e}", digits, f); // one digit more
+    if !longer.split_once('e').unwrap().0.ends_with('5') {
+        return short;
+    }
+    let all = format!("{:.800e}", f); // every digit the float has
+    let (all, all_exponent) = all.split_once('e').unwrap();
+    let end = all.len() - all.bytes().rev().take_while(|digit| *digit == b'0').count();
+    if end != longer.split_once('e').unwrap().0.len() || all_exponent != exponent {
+        return short; // not halfway
+    }
+    let lower = format!("{}e{exponent}", all[..end - 1].trim_end_matches('.'));
+    let even = lower.split_once('e').unwrap().0.bytes().last().is_some_and(|last| last % 2 == 0);
+    if even && lower.parse() == Ok(f) {
+        lower
+    } else {
+        short
+    }
+}
+
+/// A float as Python's repr writes it.
 pub fn float_repr(f: f64) -> String {
     if f.is_nan() {
         return "nan".into();
@@ -73,18 +103,23 @@ pub fn float_repr(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    let scientific = format!("{:e}", f);
+    let scientific = shortest(f);
     let (mantissa, exponent) = scientific.split_once('e').unwrap();
     let exponent: i32 = exponent.parse().unwrap();
     if !(-4..16).contains(&exponent) {
         let sign = if exponent < 0 { '-' } else { '+' };
         return format!("{mantissa}e{sign}{:02}", exponent.abs());
     }
-    let plain = format!("{}", f);
-    if plain.contains('.') {
-        plain
+    let (sign, mantissa) = mantissa.split_at(usize::from(mantissa.starts_with('-')));
+    let digits = mantissa.replace('.', "");
+    if exponent < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat(-exponent as usize - 1));
+    }
+    let whole = exponent as usize + 1;
+    if digits.len() > whole {
+        format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
     } else {
-        plain + ".0"
+        format!("{sign}{digits}{}.0", "0".repeat(whole - digits.len()))
     }
 }
 

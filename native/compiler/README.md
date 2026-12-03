@@ -20,6 +20,8 @@ C compiler (`cc`, or `$CC`). `$DEFLANG_NATIVE` names another compiler binary, an
 - calls between `def`s whose bodies are trees (`bodies.py`);
 - arithmetic and comparisons (`+ - * /`, `< > <= >= =`), `say`, `is`,
   `A0 if A1 otherwise A2`, `numbers from A0 to A1`;
+- `both A0 and A1`, `either A0 or A1`, `not A0`, `rounded`, and
+  `rounded to A1 places`;
 - `for each` over ranges, lists, tables and texts;
 - texts: joining, `length of`, `words of`, upper and lower case, `starts with`,
   `split by`, `without ... at the end`;

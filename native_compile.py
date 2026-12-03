@@ -73,6 +73,12 @@ WORDS = {
                                      'if VALUE not in self["variables"].get(A1, []):',
                                      '    raise DefException(as_text(VALUE) + " is not in " + A1)',
                                      'self["variables"][A1].remove(VALUE)')),
+    "A0 rounded": ("rounded", ("return round(number(A0))",)),
+    "A0 rounded to A1 places": ("rounded to", ("return number(round(number(A0), number(A1)))",)),
+    # logic
+    "both A0 and A1": ("both", ("return bool(A0) and bool(A1)",)),
+    "either A0 or A1": ("either", ("return bool(A0) or bool(A1)",)),
+    "not A0": ("not", ("return not A0",)),
     # tables
     "a new table": ("new table", ("return {}",)),
     "put A0 in A1 at A2": ("put", ("A1[as_text(A2)] = kept(A0)",)),
@@ -113,7 +119,8 @@ WORDS = {
 NUMBERS = {"numbers": 10, "count": 12, "first": 13, "last": 14, "largest": 15, "smallest": 16, "sum": 17,
            "joined": 18, "item": 19, "contains": 20, "new table": 21, "put": 22, "at": 23, "has": 24,
            "names": 25, "over": 26, "words": 27, "upper": 28, "lower": 29, "starts": 30, "split": 31,
-           "without": 32, "join": 33, "remove": 35, "list": 36, "ask": 37, "ask many": 38}
+           "without": 32, "join": 33, "remove": 35, "list": 36, "ask": 37, "ask many": 38,
+           "both": 39, "either": 40, "not": 41, "rounded": 42, "rounded to": 43}
 WRITTEN = {"set", "if", "each", "means", "add to", "remove", "give"}  # these get their words, not values
 # sha-256 of the `does` of `language def` that the compiler implements
 DEF_LANGUAGE = "bb8a214f31f73f1dd75a53c9731dfdc479703f1c1ef08bceb3a95c13f74d9ef4"
