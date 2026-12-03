@@ -192,6 +192,9 @@ there is no `applies to`:
 language that wants its argument name to be that variable links them with
 `self["variables"].link(NAME, PLACE)`, and whatever word then sets the name sets
 the caller's variable. `def` does that. Python and other adapters receive values.
+A loop over a list can name each item itself with
+`self["variables"].for_each(NAME, ITEMS, RUN)`, as `for each` does: setting the
+name replaces the item.
 
 An entry's `does` in `def` is a list of commands with no subject (`allow only in the
 file`), acting on that same `self["entry"]`. The `entry` library holds its Python:

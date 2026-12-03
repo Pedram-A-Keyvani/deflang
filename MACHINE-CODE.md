@@ -138,7 +138,7 @@ Each stage ends with a check that decides whether the next one starts.
    body (about 2 ms), and passes the differential test.
 5. **Kernel behavior.** Variables, scopes, hooks, errors, and the concurrency
    requirements, with one program that mixes Rust and Go bodies. Memory comes
-   first: [NATIVE-MEMORY.md](NATIVE-MEMORY.md).
+   first: [NATIVE-MEMORY.md](NATIVE-MEMORY.md), whose first step is done.
 6. **Libraries and dynamic features.** Native library words, then behavior added
    while running. That needs phrase matching in the runtime that agrees with
    Python's regular expressions, or a mode the build names explicitly.

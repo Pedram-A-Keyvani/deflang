@@ -83,6 +83,25 @@ def as_code(value) -> str:
     return repr(value)
 
 
+class _Item:
+    """The item of a list a loop's name is, as a place a name can be linked to. Once
+    the item is no longer where it was, setting the name leaves the list alone."""
+
+    def __init__(self, items: list, index: int):
+        self.items, self.index, self.value = items, index, items[index]
+
+    def __contains__(self, name):
+        return True
+
+    def __getitem__(self, name):
+        return self.value
+
+    def __setitem__(self, name, value):
+        if self.index < len(self.items) and self.items[self.index] is self.value:
+            self.items[self.index] = value
+        self.value = value
+
+
 class Variables(MutableMapping):
     """The variables some lines see: a def call's own (if they run in one), then their
     file's, with the shared names the file uses. Setting a shared name the file uses
@@ -104,6 +123,26 @@ class Variables(MutableMapping):
         """From here on, `name` is the variable at `place`, a (Variables, name):
         reading it and setting it read and set that one."""
         self.links[name] = place
+
+    def for_each(self, name, items: list, run):
+        """Call `run` once for each item of `items`, with `name` naming that item:
+        setting the name replaces the item in the list. Afterwards the name has the
+        last item, and is again what it was before."""
+        before = self.links.pop(name, None)
+        item = None
+        try:
+            index = 0
+            while index < len(items):  # items added during the loop are reached
+                item = _Item(items, index)
+                self.links[name] = (item, name)
+                run()
+                index += 1
+        finally:
+            self.links.pop(name, None)
+            if before is not None:
+                self.links[name] = before
+            if item is not None:
+                self[name] = item.value
 
     def _key(self, name):
         """The shared variable `name` means in this file, or None."""

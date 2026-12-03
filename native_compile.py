@@ -7,9 +7,10 @@ something the native compiler does, and hands that to `deflang-native`
 
 Anything else fails the build and says where. What can be compiled today: calls
 between `def`s, the library words in WORDS, whole numbers of 64 bits, floats,
-booleans, nothing, texts written in the program, and ranges of numbers.
+booleans, nothing, texts, lists and tables.
 """
 import ast
+import functools
 import hashlib
 import os
 import re
@@ -17,13 +18,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from deflang.bodies import LineReader, Unsupported
 from deflang.exception import DefException
 from deflang.execute import Execute
 from deflang.ir import _value, lower_program
-from deflang.values import as_code, describe, parse_number
 
 # the Python bodies the runtime implements, as they are written: a library that
 # changes one is refused, not silently run with the old meaning
@@ -38,17 +39,64 @@ WORDS = {
     "A0 >= A1": ("ge", ("return number(A0) >= number(A1)",)),
     "A0 = A1": ("eq", ("try:", "    return number(A0) == number(A1)",
                        "except DefException:", "    return A0 == A1")),
-    "numbers from A0 to A1": ("range", ("START, END = number(A0), number(A1)",
+    "numbers from A0 to A1": ("numbers", ("START, END = number(A0), number(A1)",
                                         "STEP = 1 if END >= START else -1",
                                         "return list(range(START, END + STEP, STEP))")),
     "say A0": ("say", ("self.say(A0)",)),
     "A0 is A1": ("set", ('self["variables"][A0] = kept(self.run(A1))',)),
     "A0 if A1 otherwise A2": ("if", ("return self.run(A0) if self.run(A1) else self.run(A2)",)),
-    "for each A0 in A1 : A2": ("each", ("for ITEM in self.run(A1):", '    self["variables"][A0] = ITEM',
-                                        "    self.run(A2)")),
+    "for each A0 in A1 : A2": ("each", (
+        "ITEMS = self.run(A1)",
+        "if isinstance(ITEMS, list):",
+        "    # the name is each item of the list: setting it replaces the item",
+        '    self["variables"].for_each(A0, ITEMS, lambda: self.run(A2))',
+        "    return None",
+        "for ITEM in ITEMS:",
+        '    self["variables"][A0] = ITEM',
+        "    self.run(A2)")),
     "A0 means A1": ("means", ('self["aliases"][A0] = A1',)),
+    # lists
+    "count of A0": ("count", ("return len(A0)",)),
+    "first of A0": ("first", ("return A0[0]",)),
+    "last of A0": ("last", ("return A0[-1]",)),
+    "largest of A0": ("largest", ("return max(number(item) for item in A0)",)),
+    "smallest of A0": ("smallest", ("return min(number(item) for item in A0)",)),
+    "sum of A0": ("sum", ("return sum(number(item) for item in A0)",)),
+    "A0 joined with A1": ("joined", ("return str(A1).join(as_text(item) for item in A0)",)),
+    "A0 # A1": ("item", ("return A0[number(A1) - 1]",)),
+    "A0 contains A1": ("contains", ("return A1 in A0",)),
+    "add A0 to A1": ("add to", ("VALUE = kept(self.run(A0))  # before the list is made or changed",
+                                'self["variables"].setdefault(A1, []).append(VALUE)')),
+    "remove A0 from A1": ("remove", ("VALUE = self.run(A0)",
+                                     'if VALUE not in self["variables"].get(A1, []):',
+                                     '    raise DefException(as_text(VALUE) + " is not in " + A1)',
+                                     'self["variables"][A1].remove(VALUE)')),
+    # tables
+    "a new table": ("new table", ("return {}",)),
+    "put A0 in A1 at A2": ("put", ("A1[as_text(A2)] = kept(A0)",)),
+    "A0 at A1": ("at", ("return A0.get(as_text(A1))",)),
+    "A0 has A1": ("has", ("return as_text(A1) in A0",)),
+    "names of A0": ("names", ("return list(A0)",)),
+    "A0 over A1": ("over", ("return kept({**A1, **A0})",)),
+    # texts
+    "length of A0": ("count", ("return len(A0)",)),
+    "words of A0": ("words", ("return str(A0).split()",)),
+    "A0 in upper case": ("upper", ("return str(A0).upper()",)),
+    "A0 in lower case": ("lower", ("return str(A0).lower()",)),
+    "A0 starts with A1": ("starts", ("return as_text(A0).startswith(as_text(A1))",)),
+    "A0 split by A1": ("split", ("return [PART.strip() for PART in as_text(A0).split(as_text(A1))]",)),
+    "A0 without A1 at the end": ("without", ("TEXT, END = as_text(A0), as_text(A1)",
+                                             "while END and TEXT.endswith(END):",
+                                             "    TEXT = TEXT[:-len(END)]",
+                                             "return TEXT")),
+    'A0 "A1" A2': ("join", ('return "".join(as_text(value) for value in a)',)),
 }
-WRITTEN = {"set", "if", "each", "means"}  # these get their words, not values
+# the words the runtime does, numbered as it numbers them
+NUMBERS = {"numbers": 10, "count": 12, "first": 13, "last": 14, "largest": 15, "smallest": 16, "sum": 17,
+           "joined": 18, "item": 19, "contains": 20, "new table": 21, "put": 22, "at": 23, "has": 24,
+           "names": 25, "over": 26, "words": 27, "upper": 28, "lower": 29, "starts": 30, "split": 31,
+           "without": 32, "join": 33, "remove": 35, "list": 36}
+WRITTEN = {"set", "if", "each", "means", "add to", "remove"}  # these get their words, not values
 # sha-256 of the `does` of `language def` that the compiler implements
 DEF_LANGUAGE = "bb8a214f31f73f1dd75a53c9731dfdc479703f1c1ef08bceb3a95c13f74d9ef4"
 _NAME = re.compile(r"[^\W\d]\w*")
@@ -174,16 +222,8 @@ class _Program:
         while len(functions) < len(self.waiting):
             functions.append(self._function(*self.waiting[len(functions)]))
         _follow_writes(main, [function for function, _ in functions])
-        out = ["texts", str(len(self.texts))]
-        for text in self.texts:
-            number = parse_number(text)
-            if number is None:
-                kind = "no 0"
-            elif isinstance(number, int):
-                kind = f"int {number}" if _SMALLEST <= number <= _LARGEST else "big 0"
-            else:
-                kind = f"float {_bits(number)}"
-            out.append(f"{_hex(text)} {_hex(describe(text))} {_hex(as_code(text))} {kind}")
+        out = [_python_tables(), "texts", str(len(self.texts))]
+        out += [_hex(text) for text in self.texts]
         out += ["sites", str(len(self.sites))]
         for segments in self.sites:
             out.append(" ".join([str(len(segments))] + [
@@ -223,17 +263,48 @@ def _follow_writes(main, functions: list):
     while changed:
         changed = False
         for function in functions:
-            for called, slots, _ in function.calls:
+            for called, slots, *_ in function.calls:
                 for position in functions[called].writes:
                     slot = slots[position]
                     if slot is not None and slot < len(function.parameters) and slot not in function.writes:
                         function.writes.add(slot)
                         changed = True
     for function in [main, *functions]:
-        for called, slots, where in function.calls:
-            if any(slots[position] is not None and slots.count(slots[position]) > 1
-                   for position in functions[called].writes):
-                function.fail(where, "one variable given twice to a def that sets it")
+        for called, slots, where, mentioned, loops in function.calls:
+            for position in functions[called].writes:
+                slot = slots[position]
+                if slot is None:
+                    continue
+                if slots.count(slot) > 1:
+                    function.fail(where, "one variable given twice to a def that sets it")
+                # the item would be replaced only when the def ends, not as it sets it
+                others = set().union(*mentioned[:position], *mentioned[position + 1:])
+                if any(slot == name and items & others for name, items in loops):
+                    function.fail(where, "a def that sets a loop's name is also given what the loop goes through")
+
+
+@functools.cache
+def _python_tables() -> str:
+    """What the runtime takes from this Python to print and read texts as it does:
+    the ranges of characters repr writes as escapes, and where each run of decimal
+    digits starts."""
+    unprintable, zeros = [], []
+    for code in range(0x80, 0x110000):
+        character = chr(code)
+        if not character.isprintable():
+            if unprintable and unprintable[-1][1] == code - 1:
+                unprintable[-1][1] = code
+            else:
+                unprintable.append([code, code])
+        elif unicodedata.decimal(character, None) == 0:
+            zeros.append(code)
+    return " ".join(["unprintable", str(len(unprintable))] + [f"{first} {last}" for first, last in unprintable]
+                    + ["digits", str(len(zeros))] + [str(zero) for zero in zeros])
+
+
+def _variables(expression: str) -> set:
+    """The variables a written expression reads."""
+    return {int(number) for number in re.findall(r"\bvar (\d+)", expression)}
 
 
 def _bits(number: float) -> int:
@@ -251,7 +322,10 @@ class _Function:
         self.set = set(parameters)  # set on every way here
         self.maybe = set(parameters)  # set on some way here
         self.writes = set()  # the parameters it sets
-        self.calls = []  # (function, for each argument its variable or None, where)
+        # (function, for each argument its variable or None, where, the variables each
+        # argument reads, the loops around: (name, the variables its items read))
+        self.calls = []
+        self.loops = []
 
     def code(self, lines: list) -> str:
         writes = ["1" if number in self.writes else "0" for number in range(len(self.parameters))]
@@ -288,6 +362,8 @@ class _Function:
             return f"float {_bits(value)}"
         if isinstance(value, str):
             return f"text {self.program.text(value)}"
+        if isinstance(value, list):  # a list of its own each time it is evaluated
+            return self.word("list", self.site(""), [self.literal(item, where) for item in value])
         self.fail(where, f"a {type(value).__name__} value: {value!r}")
 
     def expression(self, node: dict, where: str) -> str:
@@ -303,7 +379,8 @@ class _Function:
         if definition.language == "def":
             values = [self.value(argument, where) for argument in arguments]
             function = self.program.function(definition, where)
-            self.calls.append((function, [int(value[4:]) if value.startswith("var ") else None for value in values], where))
+            self.calls.append((function, [int(value[4:]) if value.startswith("var ") else None for value in values], where,
+                               [_variables(value) for value in values], tuple(self.loops)))
             return " ".join(["call", str(function), str(self.site(node["text"])), str(len(values))] + values)
         op = _word(definition)
         if op is None or op == "means":
@@ -327,16 +404,46 @@ class _Function:
         if op == "each":
             name, items, step = arguments
             items = self.words(items, where)
+            if items.startswith(f"word {NUMBERS['numbers']} "):  # gone through, it stays two numbers
+                _, _, site, _, ends = items.split(" ", 4)
+                items = f"range {site} {ends}"
             before = set(self.set)
             # a second round sees what the first set: nothing may count on it, though
             slot = self.write(name["words"], where)
+            if any(slot == outer for outer, _ in self.loops):
+                self.fail(where, f"a loop inside a loop with the same name, {name['words']!r}")
+            self.loops.append((slot, _variables(items)))
             step = self.words(step, where)
+            self.loops.pop()
             self.set = before
             return f"each {self.site(node['text'])} {slot} {items} {step}"
+        if op == "add to":
+            item, name = arguments
+            item = self.words(item, where)  # before the list is made
+            name, create = name["words"], name["words"] not in self.set
+            if create and name in self.maybe:
+                self.fail(where, f"{name!r} may be added to before it is set")
+            if create and self.loops:
+                self.fail(where, f"{name!r} is first added to inside a loop: set it before the loop")
+            slot = self.write(name, where) if create else self.slots[name]
+            return f"append {slot} {int(create)} {self.site(node['text'])} {item}"
+        if op == "remove":
+            item, name = arguments
+            item, name = self.words(item, where), name["words"]
+            if name not in self.set:
+                self.fail(where, f"{name!r} is removed from, and no line before sets it")
+            return self.word("remove", self.site(node["text"]),
+                             [item, f"var {self.slots[name]}", f"text {self.program.text(name)}"])
         values = [self.value(argument, where) for argument in arguments]
         if op == "say":
             return f"say {values[0]}"
+        if op in NUMBERS:
+            return self.word(op, self.site(node["text"]), values)
         return " ".join([op, str(self.site(node["text"]))] + values)
+
+    @staticmethod
+    def word(op: str, site: int, values: list) -> str:
+        return " ".join(["word", str(NUMBERS[op]), str(site), str(len(values))] + values)
 
     def value(self, argument: dict, where: str) -> str:
         if "words" in argument or "kept" in argument:

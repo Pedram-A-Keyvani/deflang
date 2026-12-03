@@ -18,18 +18,37 @@ C compiler (`cc`, or `$CC`). `$DEFLANG_NATIVE` names another compiler binary, an
 ## What compiles
 
 - calls between `def`s whose bodies are trees (`bodies.py`);
-- `+ - * /`, `< > <= >= =`, `say`, `is`, `A0 if A1 otherwise A2`,
-  `for each A0 in A1 : A2`, `numbers from A0 to A1`;
-- nothing, booleans, whole numbers of 64 bits, floats, texts written in the
-  program, and ranges of numbers.
+- arithmetic and comparisons (`+ - * /`, `< > <= >= =`), `say`, `is`,
+  `A0 if A1 otherwise A2`, `numbers from A0 to A1`;
+- `for each` over ranges, lists, tables and texts;
+- texts: joining, `length of`, `words of`, upper and lower case, `starts with`,
+  `split by`, `without ... at the end`;
+- lists: written in the program, `count of`, `first of`, `last of`, `#`,
+  `joined with`, `sum of`, `largest of`, `smallest of`, `add`, `remove`,
+  `contains`;
+- tables: `a new table`, `put`, `at`, `has`, `names of`, `over`;
+- the values: nothing, booleans, whole numbers of 64 bits, floats, texts, lists
+  and tables.
 
 Anything else fails the build and says where. The words above are written again
 here, in Rust; `native_compile.py` refuses a library whose Python body of one
 differs from the one the runtime follows.
 
+Memory is counted and freed as [NATIVE-MEMORY.md](../../NATIVE-MEMORY.md) says.
+With `DEFLANG_COUNT_OBJECTS` set, a finished executable reports how many objects
+are left.
+
 An argument written as a variable is that variable, as in the interpreter: a def
-that sets it sets the caller's. The same variable given twice to a def that sets
-one of them fails the build.
+that sets it sets the caller's. The build fails where an executable could not do
+the same:
+
+- the same variable given twice to a def that sets one of them;
+- inside a `for each`, a def that sets the loop's name and also gets what the loop
+  goes through.
+
+It also fails where a line would need a variable that may not exist: `add` to a
+name first used inside a loop or on one branch, `remove` from a name no line
+before sets, and reading a loop's name after the loop when nothing set it before.
 
 ## Differences from the interpreter
 
@@ -37,8 +56,9 @@ one of them fails the build.
   `/` on two whole numbers when one is beyond 2^53.
 - `def`s may call 10,000 deep. The interpreter gives up after about 40, and names
   `language def` in its message.
-- `for each` over a text stops the program: texts made while running need memory
-  management, which the runtime does not have yet. Nor does it have lists.
+- An error shows a list or table given to a def as it is when the error happens,
+  not as it was when the def was called.
+- `numbers from` refuses to make a list of more than 100,000,000 numbers.
 - A build that fails says so in other words than the interpreter's error.
 
 ## How it works
@@ -54,7 +74,9 @@ only works on its arguments is written where it is called.
 
 Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
 
-    texts N        N times: HEX HEX-repr HEX-code (no|int|big|float) BITS-or-NUMBER
+    unprintable N  N times: FIRST LAST, characters Python shows as escapes
+    digits N       N times: the zero of a run of decimal digits
+    texts N        N times: HEX
     sites N        N times: COUNT, then COUNT times (t HEX | p ARGUMENT)
     functions N    N functions
     FUNCTION       the program's lines
@@ -62,7 +84,12 @@ Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
                    then LINES expressions
     expression =   none | bool 0/1 | int N | float BITS | text T | var V
                  | (add|sub|mul|div|lt|gt|le|ge|eq|range) SITE a b
+                 | word NUMBER SITE COUNT, then COUNT expressions
+                 | append V 0/1 (make the list first) SITE item
                  | say a | set V a | each SITE V items step | if condition then otherwise
                  | call FUNCTION SITE COUNT, then COUNT expressions
+
+`range` stands only where `each` goes through it; words are numbered in
+`runtime/src/words.rs`.
 
 A site is the words of a call, for its error message.

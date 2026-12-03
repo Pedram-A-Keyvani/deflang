@@ -1,10 +1,10 @@
 # Memory in compiled programs
 
-Status: proposal. Nothing here is implemented.
+Status: the first step is implemented (texts, lists and tables in compiled
+programs). Copying later, shared variables and threads are not.
 
-A compiled program can only hold values that own no memory: numbers, booleans,
-texts written in the program, and ranges. This design adds texts built while the
-program runs, lists and tables.
+This design covers the values that own memory: texts built while the program runs,
+lists and tables.
 
 ## The behavior to match
 
@@ -18,6 +18,7 @@ Keeping a list or table keeps a copy of your own. Naming it means that very one.
 | a def that does `add 9 to A0`, called with `xs` holding `[1]`, then `say xs` | `[1, 9]` |
 | a def that does `A0 is A0 + 1`, called with `n` holding 5, then `say n` | `6` |
 | `for each one in shelf : add 7 to one` | changes the items on the shelf |
+| `for each one in shelf : one is 5` | replaces every item on the shelf with 5 |
 
 The words that keep are `is`, `add ... to`, `put ... in`, `over`, `it becomes` and
 `set ... to`. An argument written as a variable is that variable. Numbers and texts
@@ -62,13 +63,16 @@ through the object itself.
 
 - An expression's result is owned by whoever receives it. A variable holds one
   reference. Setting it releases what it held, after the new value is worked out.
-- A def borrows its arguments and returns an owned value.
-- Values in flight are kept in hidden variables, so that one clean-up block can
-  release everything when a line fails.
+- A def takes over its arguments and releases them when it ends; those it sets go
+  back to the caller. Library words only borrow theirs.
+- An error ends the program, so nothing is released on the way out of one. Catching
+  errors will need that clean-up.
 - Code for `retain` and `release` is written only where types.rs finds a kind that
   needs it. A loop over numbers gets none.
 - A value read from a list or table can be of any kind, so tags are checked again
   from there on.
+- The name of a `for each` over a list keeps track of its item: setting it replaces
+  the item, if it is still where it was.
 
 ## Ranges
 
@@ -118,7 +122,9 @@ the check below.
 - An object stays alive while a name refers to it, even when what held it lets go.
 - Errors inside words keep Python's messages, such as `list index out of range`.
   Position 0 in `A0 # A1` gives the last item, as it does now.
-- Running out of memory ends the program with a message. It cannot be caught.
+- Running out of memory ends the program. It cannot be caught.
+- One difference is known: an error shows a list or table given to a def as it is
+  when the error happens, the interpreter as it was when the def was called.
 
 ## First step
 
@@ -135,11 +141,35 @@ hidden state), reading input, shared variables and threads.
 ## Check
 
 1. The differential test passes on programs for every word above, including copies
-   and names, errors halfway through a line, and random list programs.
-2. In a test mode the runtime counts live objects: none are left at exit.
-3. The loop of calls stays at its present time.
-4. New benchmarks time building a long list and a long text, against the
-   interpreter and a hand-written Rust body.
+   and names, errors halfway through a line, random list programs, and every
+   character's upper case, lower case and way of being shown.
+2. In a test mode (`DEFLANG_COUNT_OBJECTS=1`) the runtime counts live objects: none
+   are left at exit.
+3. The numeric programs, whole process, best of 300 runs on the machine above:
+
+   | Program | Before | After |
+   |---|---|---|
+   | sum of squares, 1,000,000 iterations | 1.94 ms | 1.94 ms |
+   | one-line calls, 1,000,000 iterations | 2.30 ms | 2.59 ms |
+   | `fibonacci 25` | 1.68 ms | 1.84 ms |
+
+   The loops' machine code did not change, but where it falls in memory changes
+   its speed, by up to 15%. Functions now start at multiples of 64 bytes, so that
+   code elsewhere cannot move a loop. The previous compiler with the same
+   alignment takes 2.61 ms for the one-line calls. The recursive program's code
+   differs only in how registers and the stack are used.
+4. Building a long list and a long text:
+
+   | Program | Executable | Hand-written Rust | Interpreter |
+   |---|---|---|---|
+   | add 1,000,000 numbers to a list, then sum them | 31 ms | 2.1 ms | about 25 s (25 us per item at 10,000) |
+   | add a letter to a text 20,000 times | 5.5 ms | 7.8 ms | |
+   | add a letter to a text 100,000 times | 131 ms | 208 ms | |
+   | add a letter to a text 10,000 times | | | 326 ms |
+
+   The list is 15 times the Rust time: an item takes 24 bytes where Rust's takes
+   8, and each `add` is a call into the runtime. Each added letter makes a new
+   text, in all three.
 
 ## Effect on the native interface
 
@@ -155,15 +185,10 @@ gains operations that change objects.
 
 ## Decisions
 
-Made: keeping copies, naming does not; an argument written as a variable is that
-variable.
-
-Open:
-
-1. **Reference counting.** Recommended.
-2. **Shared variables.** Recommended: mark and lock the objects, built together
-   with concurrency.
-3. **Ranges.** Recommended: two numbers only under `for each`, a list elsewhere.
-4. **Setting the item of a loop.** `for each one in shelf : one is 5` sets the name
-   `one` and leaves the shelf as it is, although `add 5 to one` changes the item.
-   Whether `one` should be the item for `is` too is a question of the language.
+- Keeping a list or table keeps a copy; naming it does not. An argument written as
+  a variable is that variable.
+- Reference counting frees memory.
+- Shared variables: their objects are marked and locked, built together with
+  concurrency.
+- `numbers from` stays two numbers only under `for each`, and is a list elsewhere.
+- Setting the name of a `for each` over a list replaces the item.

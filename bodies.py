@@ -41,7 +41,7 @@ class LineReader:
     def __init__(self, execute, file, ids, value):
         self._body = _Body.__new__(_Body)
         self._body.execute, self._body.file, self._body.ids, self._body.value = execute, file, ids, value
-        self._body.names = set()
+        self._body.names, self._body.reading = set(), set()
 
     def read(self, line: str) -> dict:
         """The tree of `line`. Raises Unsupported, saying why."""
@@ -101,6 +101,7 @@ class _Body:
         if any(len(pattern.groupindex) != arguments for pattern in definition.patterns):
             raise Unsupported("its patterns take different numbers of arguments")
         self.names = {f"{prefix}{number}" for number in range(arguments)}
+        self.reading = set()  # the words being read as an expression
 
     def lines(self) -> list:
         found = []
@@ -142,6 +143,8 @@ class _Body:
 
     def tree(self, node) -> dict:
         if isinstance(node, Literal):
+            if _has_tuple(node.value):
+                raise Unsupported(f"has a tuple, which the IR does not tell from a list: {node.value!r}")
             try:
                 return {"literal": self.value(node.value)}
             except DefException as error:
@@ -171,12 +174,26 @@ class _Body:
 
     def reading_of(self, words: str):
         """The tree `words` read as when run, or None when they are not an expression."""
+        words = words.strip()
+        if words in self.reading:  # a phrase that gets all of its own words, like a number word
+            return None
         before = set(self.names)
+        self.reading.add(words)
         try:
-            return self.read(words.strip())
+            return self.read(words)
         except Unsupported:
             self.names = before
             return None
+        finally:
+            self.reading.discard(words)
+
+
+def _has_tuple(value) -> bool:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return any(map(_has_tuple, value))
+    return isinstance(value, tuple)
 
 
 def _is_literal(text: str) -> bool:

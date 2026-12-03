@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, List, Union
 
 from deflang.definition import Definition, Match, read_value
 from deflang.exception import DefException
-from deflang.values import Line, as_text, parse_number
+from deflang.values import Line, as_text, parse_number, kept
 
 if TYPE_CHECKING:
     from core.execute import Execute
@@ -24,7 +24,8 @@ class Literal:
     value: object
 
     def evaluate(self, engine: "Execute"):
-        return self.value
+        # a list written in a line is a new one each time the line runs
+        return kept(self.value)
 
 
 @dataclass

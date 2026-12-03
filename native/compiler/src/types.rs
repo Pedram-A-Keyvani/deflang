@@ -16,6 +16,49 @@ pub const INT: Kinds = 1 << 2;
 pub const FLOAT: Kinds = 1 << 3;
 pub const TEXT: Kinds = 1 << 4;
 pub const RANGE: Kinds = 1 << 5;
+pub const LIST: Kinds = 1 << 6;
+pub const TABLE: Kinds = 1 << 7;
+
+/// The kinds whose values refer to an object that is counted.
+pub const HEAP: Kinds = TEXT | LIST | TABLE;
+/// What can be read from a list or table: anything a program can keep.
+pub const ANY: Kinds = NONE | BOOL | INT | FLOAT | HEAP;
+
+/// The kinds a library word gives (numbered as the runtime numbers them).
+pub fn word(code: u64, arguments: &[Kinds]) -> Kinds {
+    if arguments.contains(&0) {
+        return 0; // it is never reached
+    }
+    match code {
+        // numbers from, names of, words of, split by, a list written in the program
+        10 | 25 | 27 | 31 | 36 => LIST,
+        // count of, length of
+        12 => INT,
+        // first of, last of, #: of a text, a text
+        13 | 14 | 19 if arguments[0] == TEXT => TEXT,
+        13 | 14 | 19 | 23 => ANY,
+        // largest of, smallest of, sum of
+        15..=17 => INT | FLOAT,
+        // joined with, upper and lower case, without, joining
+        18 | 28 | 29 | 32 | 33 => TEXT,
+        // contains, has, starts with
+        20 | 24 | 30 => BOOL,
+        // a new table, over
+        21 | 26 => TABLE,
+        // put, remove
+        _ => NONE,
+    }
+}
+
+/// The kinds of the items a `for each` goes through.
+pub fn item(items: Kinds) -> Kinds {
+    if items == RANGE {
+        return INT;
+    }
+    let list = if items & LIST != 0 { ANY } else { 0 };
+    let texts = if items & (TEXT | TABLE) != 0 { TEXT } else { 0 };
+    list | texts
+}
 
 /// The one tag of a set that has one kind.
 pub fn only(kinds: Kinds) -> Option<i64> {
@@ -74,7 +117,8 @@ impl Types {
         fn calls(expression: &Expression, found: &mut Vec<usize>) {
             match expression {
                 Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => {}
-                Expression::Say(a) | Expression::Set(_, a) => calls(a, found),
+                Expression::Say(a) | Expression::Set(_, a) | Expression::Append(_, _, _, a) => calls(a, found),
+                Expression::Word(_, _, arguments) => arguments.iter().for_each(|argument| calls(argument, found)),
                 Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => {
                     calls(a, found);
                     calls(b, found);
@@ -177,9 +221,20 @@ impl Types {
                 of(self, condition, variables)?;
                 of(self, then, variables)? | of(self, otherwise, variables)?
             }
+            Expression::Word(code, _, arguments) => {
+                let kinds = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;
+                word(*code, &kinds)
+            }
+            Expression::Append(number, create, _, value) => {
+                of(self, value, variables)?;
+                if *create {
+                    Self::set(variables, *number, LIST, changed)?;
+                }
+                NONE
+            }
             Expression::Each(_, number, items, step) => {
-                of(self, items, variables)?;
-                Self::set(variables, *number, INT, changed)?;
+                let items = of(self, items, variables)?;
+                Self::set(variables, *number, item(items), changed)?;
                 self.expression(program, step, variables, changed)?;
                 NONE
             }

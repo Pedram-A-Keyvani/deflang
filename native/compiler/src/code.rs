@@ -5,6 +5,11 @@
 //! takes how deep the calls are and its arguments, and gives one value; one tagged
 //! ERROR goes straight back up. A function that sets arguments also takes where to
 //! leave them, and its caller puts them back in the variables it gave.
+//!
+//! A value that refers to an object is counted: working out an expression gives a
+//! reference of the receiver's, a variable holds one, and a def takes over those of
+//! its arguments. Nothing is released on the way out of an error, which ends the
+//! program. Where no such kind is possible, no code is written for any of this.
 
 use std::collections::HashMap;
 
@@ -22,9 +27,11 @@ const NONE: i64 = 0;
 const BOOL: i64 = 1;
 const INT: i64 = 2;
 const FLOAT: i64 = 3;
-const TEXT: i64 = 4;
-const RANGE: i64 = 5;
-const ERROR: i64 = 6;
+const ERROR: i64 = 8;
+
+// library words the code asks for itself, as the runtime numbers them
+const APPEND: u64 = 34;
+const LITERAL: u64 = 36;
 
 /// Calls inside calls before a program is taken never to finish.
 const DEEPEST: i64 = 10_000;
@@ -34,6 +41,16 @@ const WORD: cranelift_codegen::ir::Type = cranelift_codegen::ir::types::I64;
 /// A value in registers, and the kinds it can be.
 #[derive(Clone, Copy)]
 struct Triple(Value, Value, Value, Kinds);
+
+/// A loop whose name is an item of a list: setting the variable replaces the item.
+/// Each is the address of what the runtime keeps for the loop.
+#[derive(Clone, Copy)]
+struct Loop {
+    variable: usize,
+    items: Value,
+    cursor: Value,
+    held: Value,
+}
 
 /// A variable: only the words its kinds need.
 #[derive(Clone, Copy)]
@@ -49,7 +66,7 @@ fn has_tag(kinds: Kinds) -> bool {
 }
 
 fn has_y(kinds: Kinds) -> bool {
-    only(kinds).is_none_or(|tag| tag == RANGE)
+    kinds == 0 || kinds & kind::RANGE != 0
 }
 
 /// The words an argument of these kinds is passed in.
@@ -68,8 +85,12 @@ fn error(problem: impl std::fmt::Display) -> String {
 
 struct Runtime {
     init: FuncId,
-    operate: FuncId,
-    not_iterable: FuncId,
+    word: FuncId,
+    retain: FuncId,
+    release: FuncId,
+    keep: FuncId,
+    next: FuncId,
+    replace: FuncId,
     too_deep: FuncId,
     truth: FuncId,
     say: FuncId,
@@ -85,7 +106,10 @@ fn signature(module: &ObjectModule, takes: usize, gives: usize) -> Signature {
 
 pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
     let mut flags = settings::builder();
-    for (name, value) in [("opt_level", "speed"), ("is_pic", "true"), ("enable_multi_ret_implicit_sret", "true")] {
+    for (name, value) in [("opt_level", "speed"), ("is_pic", "true"), ("enable_multi_ret_implicit_sret", "true"),
+                          // where a loop falls in memory changes its speed: each function
+                          // starts a line of the processor's, so unrelated code cannot move it
+                          ("log2_min_function_alignment", "6")] {
         flags.set(name, value).map_err(error)?;
     }
     let target = cranelift_native::builder().map_err(error)?.finish(settings::Flags::new(flags)).map_err(error)?;
@@ -97,9 +121,13 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         module.declare_function(name, Linkage::Import, &signature).map_err(error)
     };
     let runtime = Runtime {
-        init: import("rt_init", 2, 0)?,
-        operate: import("rt_operate", 5, 0)?,
-        not_iterable: import("rt_not_iterable", 3, 0)?,
+        init: import("rt_init", 3, 0)?,
+        word: import("rt_word", 6, 0)?,
+        retain: import("rt_retain", 2, 0)?,
+        release: import("rt_release", 2, 0)?,
+        keep: import("rt_keep", 2, 1)?,
+        next: import("rt_next", 6, 1)?,
+        replace: import("rt_replace", 4, 0)?,
         too_deep: import("rt_too_deep", 2, 0)?,
         truth: import("rt_truth", 1, 1)?,
         say: import("rt_say", 1, 0)?,
@@ -123,6 +151,13 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
     data.define(program.tables.as_bytes().to_vec().into_boxed_slice());
     module.define_data(tables, &data).map_err(error)?;
 
+    // where the runtime puts each of the program's texts when it starts
+    let texts = module.declare_data("dl_literals", Linkage::Local, true, false).map_err(error)?;
+    let mut data = DataDescription::new();
+    data.define_zeroinit(8 * program.texts.max(1));
+    data.set_align(8);
+    module.define_data(texts, &data).map_err(error)?;
+
     let recursive = module.declare_data("dl_recursive", Linkage::Export, false, false).map_err(error)?;
     let mut data = DataDescription::new();
     data.define(Box::new([types.recursive(program) as u8]));
@@ -141,7 +176,7 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut shared);
             let mut writer = Writer { module: &mut module, builder, runtime: &runtime, types: &types, program, functions: &ids, instance,
-                                      imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), depth: None, gives: instance.result, back: None, is_main };
+                                      texts, imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), loops: Vec::new(), depth: None, gives: instance.result, back: None, is_main };
             if is_main {
                 writer.main(body, tables, program.tables.len())?;
             } else {
@@ -180,6 +215,8 @@ struct Writer<'a, 'b> {
     imported: HashMap<FuncId, cranelift_codegen::ir::FuncRef>,
     variables: Vec<Slots>,
     parameters: Vec<Triple>, // as the call gave them: errors show these
+    texts: cranelift_module::DataId,
+    loops: Vec<Loop>, // the loops over lists around the code being written
     depth: Option<Value>,
     gives: Kinds, // what the function being written returns
     back: Option<Value>, // where it leaves the arguments it sets
@@ -249,6 +286,86 @@ impl Writer<'_, '_> {
         };
         let call = self.builder.ins().call(reference, arguments);
         self.builder.inst_results(call).to_vec()
+    }
+
+    /// One more reference to a value, where it can refer to an object.
+    fn retain(&mut self, value: Triple) {
+        if value.3 & kind::HEAP != 0 {
+            self.call(self.runtime.retain, &[value.0, value.1]);
+        }
+    }
+
+    /// One reference less.
+    fn release(&mut self, value: Triple) {
+        if value.3 & kind::HEAP != 0 {
+            self.call(self.runtime.release, &[value.0, value.1]);
+        }
+    }
+
+    /// What keeping `value` keeps: a list or table of its own.
+    fn keep(&mut self, value: Triple) -> Triple {
+        if value.3 & (kind::LIST | kind::TABLE) == 0 {
+            return value;
+        }
+        let x = self.call(self.runtime.keep, &[value.0, value.1])[0];
+        self.release(value);
+        Triple(value.0, x, value.2, value.3)
+    }
+
+    /// A reference to what variable `number` holds.
+    fn read(&mut self, number: usize) -> Result<Triple, String> {
+        let slots = self.variable(number)?;
+        let value = self.load(slots);
+        self.retain(value);
+        Ok(value)
+    }
+
+    /// Set variable `number`, which takes over the reference to `value`.
+    fn assign(&mut self, number: usize, value: Triple) -> Result<(), String> {
+        let slots = self.variable(number)?;
+        if slots.kinds & kind::HEAP != 0 {
+            let old = self.load(slots);
+            self.release(old);
+        }
+        self.store(slots, value);
+        let named: Vec<Loop> = self.loops.iter().filter(|each| each.variable == number).copied().collect();
+        for each in named {
+            let stored = self.load(slots);
+            let new = self.spill(&[stored]);
+            let after = self.builder.ins().load(WORD, MemFlagsData::trusted(), each.cursor, 0);
+            self.call(self.runtime.replace, &[each.items, after, each.held, new]);
+        }
+        Ok(())
+    }
+
+    /// A value of these kinds from the three words at `address`.
+    fn fetch(&mut self, address: Value, kinds: Kinds) -> Triple {
+        let words: Vec<Value> = (0..3).map(|n| self.builder.ins().load(WORD, MemFlagsData::trusted(), address, 8 * n)).collect();
+        self.assemble(kinds, has_tag(kinds).then_some(words[0]), words[1], Some(words[2]))
+    }
+
+    /// Room on the stack, filled with zeros: its address.
+    fn room(&mut self, words: u32) -> Value {
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * words, 3));
+        let pointer = self.module.target_config().pointer_type();
+        let zero = self.constant(0);
+        for n in 0..words {
+            self.builder.ins().stack_store(pointer, zero, slot, 8 * n as i32);
+        }
+        self.builder.ins().stack_addr(pointer, slot, 0)
+    }
+
+    /// A call of a library word, which borrows its arguments.
+    fn word(&mut self, code: u64, site: u64, arguments: &[Triple], kinds: Kinds) -> Triple {
+        let given = self.spill(arguments);
+        let parameters = self.parameters_address();
+        let out = self.room(3);
+        let count = self.constant(arguments.len() as i64);
+        let (code, site) = (self.constant(code as i64), self.constant(site as i64));
+        self.call(self.runtime.word, &[code, site, given, count, parameters, out]);
+        let words: Vec<Value> = (0..3).map(|n| self.builder.ins().load(WORD, MemFlagsData::trusted(), out, 8 * n)).collect();
+        self.check(Triple(words[0], words[1], words[2], kinds));
+        self.assemble(kinds, has_tag(kinds).then_some(words[0]), words[1], Some(words[2]))
     }
 
     /// Values written where the runtime can read them: their address.
@@ -336,7 +453,15 @@ impl Writer<'_, '_> {
         for number in 0..body.variables {
             let slots = self.slots(self.instance.variables[number]);
             let value = match self.parameters.get(number) {
-                Some(value) => *value,
+                Some(value) => {
+                    let value = *value;
+                    // the variable takes over the argument; where it is set, errors
+                    // still show what was given
+                    if body.writes[number] {
+                        self.retain(value);
+                    }
+                    value
+                }
                 // never read before a line sets it
                 None => self.triple(NONE, 0),
             };
@@ -348,38 +473,56 @@ impl Writer<'_, '_> {
     /// A def: its value is the value of the last line that has one.
     fn function(&mut self, body: &Function) -> Result<(), String> {
         self.start(body);
-        let result = self.slots(self.gives);
+        // an earlier line's value is held until a later one replaces it, so the slot
+        // takes every line's kinds, not only those the def can end with
+        let mut held = self.gives;
+        for line in &body.lines {
+            held |= self.kinds_of(line)? & !kind::NONE;
+        }
+        let result = self.slots(held);
         let nothing = self.triple(NONE, 0);
         self.store(result, nothing);
-        let mut kinds = kind::NONE;
         for line in &body.lines {
             let value = self.expression(line)?;
-            kinds = kind::after(kinds, value.3);
             if value.3 & kind::NONE == 0 {
-                self.store(result, value);
+                self.replace_result(result, value);
             } else if value.3 != kind::NONE {
                 let has_none = self.is(value.0, NONE);
                 let done = self.builder.create_block();
                 let keep = self.builder.create_block();
                 self.builder.ins().brif(has_none, done, &[], keep, &[]);
                 self.builder.switch_to_block(keep);
-                self.store(result, value);
+                self.replace_result(result, value);
                 self.builder.ins().jump(done, &[]);
                 self.builder.switch_to_block(done);
             }
         }
-        if let Some(back) = self.back {
-            for (number, _) in body.writes.iter().enumerate().filter(|(_, writes)| **writes) {
-                let slots = self.variable(number)?;
-                let value = self.load(slots);
+        // the arguments it sets go back to the caller; what the others hold ends here
+        for number in 0..body.variables {
+            let slots = self.variable(number)?;
+            let value = self.load(slots);
+            if body.writes.get(number) == Some(&true) {
+                let back = self.back.ok_or_else(|| error("nowhere to leave an argument"))?;
                 for (part, word) in [value.0, value.1, value.2].into_iter().enumerate() {
                     self.builder.ins().store(MemFlagsData::trusted(), word, back, (24 * number + 8 * part) as i32);
                 }
+                let given = self.parameters[number];
+                self.release(given);
+            } else {
+                self.release(value);
             }
         }
         let value = self.load(result);
         self.give(value);
         Ok(())
+    }
+
+    fn replace_result(&mut self, result: Slots, value: Triple) {
+        if result.kinds & kind::HEAP != 0 {
+            let old = self.load(result);
+            self.release(old);
+        }
+        self.store(result, value);
     }
 
     /// The program's lines: each value is shown.
@@ -389,11 +532,19 @@ impl Writer<'_, '_> {
         let pointer = self.module.target_config().pointer_type();
         let address = self.builder.ins().symbol_value(pointer, global);
         let length = self.constant(length as i64);
-        self.call(self.runtime.init, &[address, length]);
+        let global = self.module.declare_data_in_func(self.texts, self.builder.func);
+        let texts = self.builder.ins().symbol_value(pointer, global);
+        self.call(self.runtime.init, &[address, length, texts]);
         for line in &body.lines {
             let value = self.expression(line)?;
             let address = self.spill(&[value]);
             self.call(self.runtime.result, &[address]);
+            self.release(value);
+        }
+        for number in 0..body.variables {
+            let slots = self.variable(number)?;
+            let value = self.load(slots);
+            self.release(value);
         }
         let zero = self.constant(0);
         self.builder.ins().return_(&[zero]);
@@ -411,27 +562,51 @@ impl Writer<'_, '_> {
             Expression::Bool(b) => self.triple(BOOL, *b as i64),
             Expression::Int(n) => self.triple(INT, *n),
             Expression::Float(bits) => self.triple(FLOAT, *bits),
-            Expression::Text(index) => self.triple(TEXT, *index as i64),
-            Expression::Variable(number) => {
-                let slots = self.variable(*number)?;
-                self.load(slots)
+            Expression::Text(index) => {
+                let global = self.module.declare_data_in_func(self.texts, self.builder.func);
+                let pointer = self.module.target_config().pointer_type();
+                let address = self.builder.ins().symbol_value(pointer, global);
+                let x = self.builder.ins().load(WORD, MemFlagsData::trusted(), address, 8 * *index as i32);
+                self.assemble(kind::TEXT, None, x, None)
             }
+            Expression::Variable(number) => self.read(*number)?,
             Expression::Set(number, value) => {
                 let value = self.expression(value)?;
-                let slots = self.variable(*number)?;
-                self.store(slots, value);
+                let value = self.keep(value);
+                self.assign(*number, value)?;
                 self.triple(NONE, 0)
             }
             Expression::Say(value) => {
                 let value = self.expression(value)?;
                 let address = self.spill(&[value]);
                 self.call(self.runtime.say, &[address]);
+                self.release(value);
                 self.triple(NONE, 0)
             }
             Expression::Operate(operation, site, a, b) => {
                 let a = self.expression(a)?;
                 let b = self.expression(b)?;
                 self.operate(*operation, *site, a, b)
+            }
+            Expression::Word(code, site, arguments) => {
+                let values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
+                let kinds: Vec<Kinds> = values.iter().map(|value| value.3).collect();
+                let result = self.word(*code, *site, &values, kind::word(*code, &kinds));
+                values.into_iter().for_each(|value| self.release(value));
+                result
+            }
+            Expression::Append(number, create, site, value) => {
+                let value = self.expression(value)?;
+                let value = self.keep(value);
+                if *create {
+                    let list = self.word(LITERAL, *site, &[], kind::LIST);
+                    self.assign(*number, list)?;
+                }
+                let slots = self.variable(*number)?;
+                let list = self.load(slots);
+                self.word(APPEND, *site, &[list, value], kind::NONE);
+                self.release(value);
+                self.triple(NONE, 0)
             }
             Expression::If(condition, then, otherwise) => {
                 let condition = self.expression(condition)?;
@@ -452,41 +627,11 @@ impl Writer<'_, '_> {
             }
             Expression::Each(site, number, items, step) => {
                 let items = self.expression(items)?;
-                if items.3 != kind::RANGE {
-                    let is_range = self.is(items.0, RANGE);
-                    let other = self.branch(is_range);
-                    let numbers = self.builder.current_block().unwrap();
-                    self.builder.switch_to_block(other);
-                    self.rarely();
-                    let given = self.spill(&[items]);
-                    let parameters = self.parameters_address();
-                    let site = self.constant(*site as i64);
-                    self.call(self.runtime.not_iterable, &[site, given, parameters]);
-                    self.give_up();
-                    self.builder.switch_to_block(numbers);
+                if items.3 == kind::RANGE {
+                    self.count(*number, items, step)?;
+                } else {
+                    self.each(*site, *number, items, step)?;
                 }
-                let (first, last) = (items.1, items.2);
-                let up = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, last, first);
-                let (one, minus) = (self.constant(1), self.constant(-1));
-                let stride = self.builder.ins().select(up, one, minus);
-                let current = self.builder.declare_var(WORD);
-                self.builder.def_var(current, first);
-                let again = self.builder.create_block();
-                self.builder.ins().jump(again, &[]);
-                self.builder.switch_to_block(again);
-                let n = self.builder.use_var(current);
-                let item = self.assemble(kind::INT, None, n, None);
-                let slots = self.variable(*number)?;
-                self.store(slots, item);
-                self.expression(step)?;
-                // stop at the last number, before stepping past what 64 bits hold
-                let n = self.builder.use_var(current);
-                let more = self.builder.ins().icmp(IntCC::NotEqual, n, last);
-                let done = self.branch(more);
-                let next = self.builder.ins().iadd(n, stride);
-                self.builder.def_var(current, next);
-                self.builder.ins().jump(again, &[]);
-                self.builder.switch_to_block(done);
                 self.triple(NONE, 0)
             }
             Expression::Call(function, site, arguments) => {
@@ -494,8 +639,8 @@ impl Writer<'_, '_> {
                 // a variable is read when the call is made: a later argument may set it
                 for (value, argument) in values.iter_mut().zip(arguments) {
                     if let Expression::Variable(number) = argument {
-                        let slots = self.variable(*number)?;
-                        *value = self.load(slots);
+                        self.release(*value);
+                        *value = self.read(*number)?;
                     }
                 }
                 let depth = match self.depth {
@@ -539,15 +684,12 @@ impl Writer<'_, '_> {
                 self.check(value);
                 if let Some(back) = back {
                     let types = self.types;
-                    for (position, argument) in arguments.iter().enumerate() {
-                        if let (true, Expression::Variable(variable)) = (body.writes[position], argument) {
-                            let words: Vec<Value> = (0..3)
-                                .map(|part| self.builder.ins().load(WORD, MemFlagsData::trusted(), back, (24 * position + 8 * part) as i32))
-                                .collect();
-                            let kinds = types.instances[number].variables[position];
-                            let left = self.assemble(kinds, has_tag(kinds).then_some(words[0]), words[1], Some(words[2]));
-                            let slots = self.variable(*variable)?;
-                            self.store(slots, left);
+                    for (position, argument) in arguments.iter().enumerate().filter(|(position, _)| body.writes[*position]) {
+                        let address = self.builder.ins().iadd_imm_s(back, 24 * position as i64);
+                        let left = self.fetch(address, types.instances[number].variables[position]);
+                        match argument {
+                            Expression::Variable(variable) => self.assign(*variable, left)?,
+                            _ => self.release(left),
                         }
                     }
                 }
@@ -557,9 +699,95 @@ impl Writer<'_, '_> {
         })
     }
 
+    /// `for each` over a range, which stays two numbers.
+    fn count(&mut self, number: usize, items: Triple, step: &Expression) -> Result<(), String> {
+        let (first, last) = (items.1, items.2);
+        let up = self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, last, first);
+        let (one, minus) = (self.constant(1), self.constant(-1));
+        let stride = self.builder.ins().select(up, one, minus);
+        let current = self.builder.declare_var(WORD);
+        self.builder.def_var(current, first);
+        let again = self.builder.create_block();
+        self.builder.ins().jump(again, &[]);
+        self.builder.switch_to_block(again);
+        let n = self.builder.use_var(current);
+        let item = self.assemble(kind::INT, None, n, None);
+        self.assign(number, item)?;
+        let value = self.expression(step)?;
+        self.release(value);
+        // stop at the last number, before stepping past what 64 bits hold
+        let n = self.builder.use_var(current);
+        let more = self.builder.ins().icmp(IntCC::NotEqual, n, last);
+        let done = self.branch(more);
+        let next = self.builder.ins().iadd(n, stride);
+        self.builder.def_var(current, next);
+        self.builder.ins().jump(again, &[]);
+        self.builder.switch_to_block(done);
+        Ok(())
+    }
+
+    /// `for each` over a list, a table or a text.
+    fn each(&mut self, site: u64, number: usize, items: Triple, step: &Expression) -> Result<(), String> {
+        let list = items.3 & kind::LIST != 0;
+        let kinds = kind::item(items.3);
+        let source = self.spill(&[items]);
+        let cursor = self.room(1);
+        let size = self.room(1);
+        let held = self.room(3);
+        let out = self.room(3);
+        let again = self.builder.create_block();
+        let body = self.builder.create_block();
+        let over = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().jump(again, &[]);
+        self.builder.switch_to_block(again);
+        let parameters = self.parameters_address();
+        let site = self.constant(site as i64);
+        let found = self.call(self.runtime.next, &[source, cursor, size, site, parameters, out])[0];
+        let one = self.is(found, 1);
+        self.builder.ins().brif(one, body, &[], over, &[]);
+        self.builder.switch_to_block(over);
+        let none = self.is(found, 0);
+        let failed = self.builder.create_block();
+        self.builder.ins().brif(none, done, &[], failed, &[]);
+        self.builder.switch_to_block(failed);
+        self.rarely();
+        self.give_up();
+        self.builder.switch_to_block(body);
+        let item = self.fetch(out, kinds);
+        self.assign(number, item)?;
+        if list {
+            // what the name stands for, kept to find the item again
+            let before = self.fetch(held, kinds);
+            self.release(before);
+            let slots = self.variable(number)?;
+            let value = self.load(slots);
+            self.retain(value);
+            for (part, word) in [value.0, value.1, value.2].into_iter().enumerate() {
+                self.builder.ins().store(MemFlagsData::trusted(), word, held, 8 * part as i32);
+            }
+            self.loops.push(Loop { variable: number, items: source, cursor, held });
+        }
+        let value = self.expression(step)?;
+        self.release(value);
+        if list {
+            self.loops.pop();
+        }
+        self.builder.ins().jump(again, &[]);
+        self.builder.switch_to_block(done);
+        if list {
+            // not ANY's tag: nothing is held when there was no item
+            let last = self.fetch(held, kind::ANY);
+            self.release(last);
+        }
+        self.release(items);
+        Ok(())
+    }
+
     /// A small def's line, written here with the call's values as its arguments:
     /// its errors show them, and go up from here as they would from the call.
     fn inline(&mut self, number: usize, line: &Expression, values: Vec<Triple>) -> Result<Triple, String> {
+        let given = values.clone();
         let slots: Vec<Slots> = values
             .iter()
             .map(|value| {
@@ -573,13 +801,19 @@ impl Writer<'_, '_> {
         self.instance = &types.instances[number];
         let value = self.expression(line);
         (self.instance, self.variables, self.parameters) = outer;
-        value
+        let value = value?;
+        given.into_iter().for_each(|argument| self.release(argument));
+        Ok(value)
     }
 
     /// The kinds of an expression not yet written, in this instance.
     fn kinds_of(&self, expression: &Expression) -> Result<Kinds, String> {
         Ok(match expression {
-            Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) => kind::NONE,
+            Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..) => kind::NONE,
+            Expression::Word(code, _, arguments) => {
+                let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
+                kind::word(*code, &kinds)
+            }
             Expression::Bool(_) => kind::BOOL,
             Expression::Int(_) => kind::INT,
             Expression::Float(_) => kind::FLOAT,
@@ -610,6 +844,7 @@ impl Writer<'_, '_> {
         self.builder.switch_to_block(other);
         let address = self.spill(&[value]);
         let truth = self.call(self.runtime.truth, &[address])[0];
+        self.release(value);
         self.builder.def_var(result, truth);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);
@@ -662,14 +897,9 @@ impl Writer<'_, '_> {
         }
         self.builder.switch_to_block(slow);
         self.rarely();
-        let given = self.spill(&[a, b]);
-        let parameters = self.parameters_address();
-        let out = self.spill(&[a]);
-        let (operation, site) = (self.constant(operation as i64), self.constant(site as i64));
-        self.call(self.runtime.operate, &[operation, site, given, parameters, out]);
-        let words: Vec<Value> = (0..3).map(|n| self.builder.ins().load(WORD, MemFlagsData::trusted(), out, 8 * n)).collect();
-        let value = Triple(words[0], words[1], words[2], kinds);
-        self.check(value);
+        let value = self.word(operation, site, &[a, b], kinds);
+        self.release(a);
+        self.release(b);
         self.store(result, value);
         self.builder.ins().jump(join, &[]);
         self.builder.switch_to_block(join);

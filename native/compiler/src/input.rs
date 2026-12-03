@@ -6,6 +6,8 @@ pub enum Expression {
     Int(i64),
     Float(i64), // its bits
     Text(u64),
+    Word(u64, u64, Vec<Expression>), // a library word's number, site, arguments
+    Append(usize, bool, u64, Box<Expression>), // list variable, whether to make it, site, item
     Variable(usize),
     Operate(u64, u64, Box<Expression>, Box<Expression>), // operation, site
     Say(Box<Expression>),
@@ -24,8 +26,10 @@ pub struct Function {
 }
 
 pub struct Program<'a> {
-    /// The texts and sites, which the runtime reads when the program starts.
+    /// The texts, sites and Python's tables, which the runtime reads when the program
+    /// starts, and how many texts there are.
     pub tables: &'a str,
+    pub texts: usize,
     pub functions: Vec<Function>,
     pub main: Function,
 }
@@ -57,6 +61,12 @@ impl<'a> Words<'a> {
             "float" => Expression::Float(self.number()?),
             "text" => Expression::Text(self.number()?),
             "var" => Expression::Variable(self.number()?),
+            "word" => {
+                let (code, site, count) = (self.number()?, self.number()?, self.number::<usize>()?);
+                let arguments = (0..count).map(|_| self.expression()).collect::<Result<_, _>>()?;
+                Expression::Word(code, site, arguments)
+            }
+            "append" => Expression::Append(self.number()?, self.number::<u8>()? != 0, self.number()?, self.boxed()?),
             "say" => Expression::Say(self.boxed()?),
             "set" => Expression::Set(self.number()?, self.boxed()?),
             "each" => Expression::Each(self.number()?, self.number()?, self.boxed()?, self.boxed()?),
@@ -90,5 +100,7 @@ pub fn read(source: &str) -> Result<Program<'_>, String> {
     let count: usize = words.number()?;
     let functions = (0..count).map(|_| words.function()).collect::<Result<_, _>>()?;
     let main = words.function()?;
-    Ok(Program { tables: &source[..start], functions, main })
+    let mut head = source[..start].split_ascii_whitespace().skip_while(|word| *word != "texts").skip(1);
+    let texts = head.next().and_then(|count| count.parse().ok()).ok_or("the program has no texts")?;
+    Ok(Program { tables: &source[..start], texts, functions, main })
 }
