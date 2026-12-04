@@ -51,7 +51,9 @@ DEFINITION_CYCLES = ("call", "body", "line", "scope")
 #                in its places, A0, A1, ..., when it is written by `words`
 #   a modifier:  "definition" (just made), or "name"
 #   a statement: its words, as the arguments of its `does` (A0, A1, ...); "reading" says
-#                its `does` runs while lines are read, as in check and compile
+#                its `does` runs while lines are read, as in check and compile; with
+#                `ahead`, it only sets how the file is read, and is checked before the
+#                lines above it run
 # A `does` runs where the entry acts: in the variables of the line.
 
 # the fields each kind may have (`does in LANGUAGE`, `hook ...` and `replaces` are every kind's)
@@ -84,6 +86,7 @@ class Entry:
     file: Optional[object] = None               # the file that declared it; None: built in
     built_in: bool = False
     reading: bool = False                       # a statement that must run while lines are read
+    ahead: bool = False                         # one that is checked before the lines above it run
     line: int = 0                               # its line in that file
     reading_does: bool = False                  # while its `does` lines are read
     reading_definition: Optional[Definition] = None  # the body its deeper lines belong to now

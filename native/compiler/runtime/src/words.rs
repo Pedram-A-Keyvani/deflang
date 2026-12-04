@@ -198,12 +198,18 @@ fn operate(op: u64, a: Value, b: Value) -> Result<Value, Fault> {
         if op == RANGE_OF {
             return Ok(Value { tag: RANGE, x: first as u64, y: last as u64 });
         }
+        // how many, if Python can count them
         let count = first.abs_diff(last);
-        if count >= 100_000_000 {
-            return Err(Fault::Raised("MemoryError", "a list of more than 100,000,000 numbers".into()));
+        let Some(count) = count.checked_add(1).filter(|count| *count <= i64::MAX as u64) else {
+            return Err(Fault::Raised("OverflowError", "Python int too large to convert to C ssize_t".into()));
+        };
+        let mut items = Vec::new();
+        if items.try_reserve_exact(count as usize).is_err() {
+            return Err(Fault::Raised("MemoryError", String::new()));
         }
         let step: i64 = if last >= first { 1 } else { -1 };
-        return Ok(list((0..=count as i64).map(|n| Value::int(first + n * step)).collect()));
+        items.extend((0..count as i64).map(|n| Value::int(first + n * step)));
+        return Ok(list(items));
     }
     if op == DIV {
         if real(b) == 0.0 {

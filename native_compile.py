@@ -126,7 +126,7 @@ NUMBERS = {"numbers": 10, "count": 12, "first": 13, "last": 14, "largest": 15, "
            "both": 39, "either": 40, "not": 41, "rounded": 42, "rounded to": 43}
 WRITTEN = {"set", "if", "each", "means", "add to", "remove", "give"}  # these get their words, not values
 # sha-256 of the `does` of `language def` that the compiler implements
-DEF_LANGUAGE = "bb8a214f31f73f1dd75a53c9731dfdc479703f1c1ef08bceb3a95c13f74d9ef4"
+DEF_LANGUAGE = "8b76ea97f8266f018d8a04a798ad21d085831c8a41d370008302b6f6f95eebfe"
 # the statements that only set how their file is read, with what they do: the build has
 # done it, so nothing is left for the executable
 SETTINGS = {"argument": "set argument name to A0", "comment": "set comment marker to A0",

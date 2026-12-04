@@ -110,7 +110,7 @@ def-lang setup --global-folder PATH
 `explain` reads the program's definitions and prints JSON showing which phrases
 the expression uses, where they were defined, and how their arguments were read.
 It also identifies matching statements and modifiers. Like `check`, reading a
-program can run statements marked `reading yes` and other extension code used to
+program can run statements marked `reading` and other extension code used to
 define its language; use it only with trusted program sources.
 
 ## Learn the language

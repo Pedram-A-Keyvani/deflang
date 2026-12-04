@@ -185,7 +185,7 @@ Brackets after a language name mean flags only.
 | `hook CYCLE PHASE in LANGUAGE` | every kind | behavior added to a cycle (section 5); body one level in |
 | `words` | a statement | the words it matches, written like a pattern: `comment is A0` |
 | `words` | a flag | how it is written in brackets: `cache A0 seconds`; without it, its name |
-| `reading` | a statement | `yes` if its `does` runs while lines are read (`check`, `compile`), not at run time |
+| `reading` | a statement | `yes` if its `does` runs while lines are read (`check`, `compile`), not at run time; `ahead` if it also only sets how the file is read, so a file's lines it matches are checked before the lines above them run |
 | `editor` | a language | VS Code's language id, for coloring and formatting its bodies |
 | `replaces` | every kind | the file that declared the entry it replaces, named as `use` names it |
 
@@ -331,11 +331,14 @@ no second language implementation.
 ignores it, and `--debug` reads the sources in debug mode. `check` always reads the
 sources. A build is stale when any file it read has changed.
 
-A statement with `reading yes` runs while a build is read, because how the following
-lines are read depends on it: `comment is`, `argument is`, `indent`, and `in the scope
-of`. Other statements (`error`, `` `…` ``, …) and expressions are recorded and run
-only when the artifact runs. Builds do not capture runtime values or write back to
-themselves: edits and generated definitions change the live snapshot, not the file.
+A statement with `reading yes` or `reading ahead` runs while a build is read, because
+how the following lines are read depends on it. `in the scope of` says `yes`.
+`comment is`, `argument is` and `indent` say `ahead`: they only set how their file is
+read, so the interpreter also checks them before the lines above them run, and a wrong
+one stops the program before it prints anything. Other statements (`error`,
+`` `…` ``, …) and expressions are recorded and run only when the artifact runs. Builds
+do not capture runtime values or write back to themselves: edits and generated
+definitions change the live snapshot, not the file.
 
 Library-local functions (`written`, `regex`, `later`, `internal`) are kept as hook
 modes. Hooks are `Definition` objects, so they travel in the build; compiled Python

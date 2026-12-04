@@ -24,7 +24,7 @@ from functools import cached_property
 from typing import Callable, Iterable, List, Optional
 
 from deflang.exception import DefException
-from deflang.values import Code, Line, as_text, number, parse_number, as_code, kept
+from deflang.values import Code, Line, as_text, number, parse_number, as_code, kept, read_input
 
 # where argument N goes in a def-lang body line
 _SLOT = "{}"
@@ -272,6 +272,7 @@ class Definition:
                 "Code": Code,
                 "Line": Line,
                 "DefException": DefException,
+                "input": read_input,
             }
             try:
                 exec(compile(source, f"<def {self.source}>", "exec"), namespace)

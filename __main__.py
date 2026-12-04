@@ -59,10 +59,12 @@ def run(name: str, execute: Execute, artifact: Path = None):
     if not file.is_file():
         raise DefException(f"no program {file}")
     execute.program_dir = file.resolve().parent
-    for line in file.read_text().splitlines():
+    lines = file.read_text().splitlines()
+    for number, line in enumerate(lines, start=1):
         result = execute.run(line)
         if result is not None:
             print(f"{GRAY}{result}{DEFAULT}")
+        execute.read_ahead(line, lines[number:], number + 1)
 
 
 def run_command(rest: list):
@@ -76,6 +78,9 @@ def run_command(rest: list):
         print(__doc__.strip())
         return 2
     name = rest[0]
+    if hasattr(sys.stdin, "reconfigure"):
+        # each line typed is checked as it is read (values.read_input), not ahead of it
+        sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
     execute = Execute(output=lambda value: print(f"{GRAY}{value}{DEFAULT}"))
     artifact = build.artifact_for(name)
     if mode == "debug":

@@ -122,7 +122,12 @@ class Variables(MutableMapping):
     def link(self, name, place: tuple):
         """From here on, `name` is the variable at `place`, a (Variables, name):
         reading it and setting it read and set that one."""
-        self.links[name] = place
+        other, there = place
+        # straight to the variable itself: a def that hands its argument on, level after
+        # level, would else look for it through them all
+        while isinstance(other, Variables) and there in other.links:
+            other, there = other.links[there]
+        self.links[name] = (other, there)
 
     def for_each(self, name, items: list, run):
         """Call `run` once for each item of `items`, with `name` naming that item:
@@ -193,3 +198,24 @@ class Variables(MutableMapping):
 
     def __len__(self):
         return len(self._all())
+
+
+class _NotUTF8(UnicodeDecodeError):
+    """Input that is not UTF-8, said as a native executable says it."""
+
+    def __str__(self):
+        return "the input is not UTF-8"
+
+
+_NotUTF8.__name__ = "UnicodeDecodeError"
+
+
+def read_input(prompt=""):
+    """`input` for Python bodies."""
+    try:
+        line = input(prompt)
+        line.encode("utf-8")  # bytes that were no UTF-8, kept by surrogateescape
+    except UnicodeError as error:
+        found = error.object if isinstance(error.object, bytes) else b""
+        raise _NotUTF8("utf-8", found, 0, 0, "") from None
+    return line

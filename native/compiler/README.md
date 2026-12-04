@@ -68,15 +68,7 @@ read. The executable then stops as the interpreter does (`unknown name`), and
 
 - A whole number beyond 64 bits stops the program with an `OverflowError`. So does
   `/` on two whole numbers when one is beyond 2^53.
-- `def`s may call 10,000 deep. The interpreter gives up after about 40, and names
-  `language def` in its message.
-- An error shows a list or table given to a def as it is when the error happens,
-  not as it was when the def was called.
-- `numbers from` refuses to make a list of more than 100,000,000 numbers.
 - A build that fails says so in other words than the interpreter's error.
-- A setting that is wrong, such as `indent x`, fails the build; the interpreter
-  runs the lines before it first.
-- Input that is not UTF-8 stops the program with a shorter message.
 
 ## How it works
 

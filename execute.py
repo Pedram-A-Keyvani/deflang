@@ -11,6 +11,7 @@ import ast
 import contextlib
 import os
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -23,7 +24,14 @@ from deflang.exception import DefException
 from deflang.tree import Parser
 from deflang.kernel import DEFAULT_COMMENT, DEFAULT_INDENT, new_place
 from deflang.language import Language, ObservedDict, ObservedList
-from deflang.values import Variables, as_text
+from deflang.values import Variables, as_code, as_text
+
+# calls of def-lang defs inside each other before a program is taken never to finish:
+# the same as in a native executable
+DEEPEST = 10_000
+# the Python calls one of them can take, to give Python room for DEEPEST (from 3.12 a
+# recursion too deep for it stops with an error, not a crash)
+_FRAMES = 200 if sys.version_info >= (3, 12) else 0
 
 _USE = re.compile(r"use\s+(.+)")
 _USE_FROM = re.compile(r"(.+?)\s+from\s+(\S+)")  # use visits, total as t from counter
@@ -102,8 +110,9 @@ class Execute:
         self._parser = Parser(self)
         self._current_entry: Optional[kernels.Entry] = None  # the entry whose fields are being read
         # what a def-lang body's bound argument names stand for in its error messages:
-        # the words written at the call, innermost body last (see display_values)
+        # the values given at the call, innermost body last (see display_values)
         self._display: List[dict] = []
+        self._depth = 0  # the calls of def-lang defs inside each other
         # the cycles running now, innermost last: self["cycle"] (see cycle() and call())
         self._cycles: List[dict] = []
         self._cycle_id = 0
@@ -123,6 +132,7 @@ class Execute:
         self.kernel["shared"].clear()
         self._place(None)["argument"] = "A"
         self._display.clear()
+        self._depth = 0
         self._variables = Variables(None, self._place(None), self.kernel["shared"])
         # self["answer"]: _answer is what the running line set, _before what it can
         # read of the line before it; _first is what the first of run_lines' lines reads
@@ -607,7 +617,8 @@ class Execute:
             entry.words = Definition(value, language="python", file=entry.file)
             entry.words.add_patterns(value, self._argument_name)
         elif found == "reading":
-            entry.reading = value.strip().lower() in ("yes", "true", "1")
+            entry.ahead = value.strip().lower() == "ahead"
+            entry.reading = entry.ahead or value.strip().lower() in ("yes", "true", "1")
         elif found == "replaces":
             old = entry.replaced
             if old is None:
@@ -637,6 +648,34 @@ class Execute:
             return self.call(entry.does, list(arguments), f"{entry.kind} {entry.name}")
         finally:
             self._entries.pop()
+
+    def read_ahead(self, line: str, rest: list, number: int):
+        """After `line`, which may have brought in statements: check the lines `rest` of
+        the file, the first of them its line `number`, that a statement read `ahead`
+        matches. Such a statement only sets how the file is read, so a wrong one is an
+        error before anything below `line` runs, as it fails a native build."""
+        if self.compiling or self.checking or line[:1].isspace() or not _USE.fullmatch(line.strip()):
+            return
+        ahead = [entry for entry in self.kernel["statement"].values() if entry.ahead and entry.words is not None]
+        if not ahead:
+            return
+        place = self._reading()
+        before = dict(place)
+        try:
+            for number, text in enumerate(rest, start=number):
+                if not text.strip() or text[0].isspace() or text.lstrip().startswith(self._comment):
+                    continue
+                matches = [(entry, found) for entry in ahead if (found := entry.words.matches(text.strip()))]
+                if len(matches) == 1:
+                    entry, found = matches[0]
+                    try:
+                        self._do(entry, {"scope": []}, found[0].arguments)
+                    except DefException as error:
+                        error.line = number
+                        raise
+        finally:
+            for key, value in before.items():
+                place[key] = value
 
     def _statement(self, line: str, level: int = 0, hooks=()):
         """A statement a library declared (`statement NAME` with `words`): run it, and give
@@ -884,6 +923,7 @@ class Execute:
                     result = self.run(line)
                     if result is not None and self._output is not None:
                         self._output(result)
+                    self.read_ahead(line, lines[number:], number + 1)
                 except DefException as error:
                     failed(error, number)
                     skipping = True
@@ -1098,12 +1138,20 @@ class Execute:
         """A Python body itself; another language's body by that language's `does`, which
         acts on it (self["entry"]: its body, its values, ...). The definition's value is
         what that `does` gives, or else the body it leaves."""
+        counted = definition.language == "def" and definition.reads_values and not definition.in_place
+        if counted and self._depth >= DEEPEST:
+            raise DefException(f"'{self._display_text(text)}' never finishes (it keeps matching itself)")
         # the phrases a body runs are part of the calling line (run_lines starts lines). They
         # are in the scope of the line that calls it (a Python body may run its words),
         # until they get variables of their own (see own_variables)
         outer = self._answers, self._call_indent, self._scope_base, self._scope_levels
         self._answers, self._call_indent = None, DEFAULT_INDENT
         self._scope_base, self._scope_levels = self._scopes_now(), []
+        limit = sys.getrecursionlimit() if counted and not self._depth else None
+        if counted:
+            self._depth += 1
+            if sys.getrecursionlimit() < (needed := self._depth * _FRAMES):
+                sys.setrecursionlimit(needed + 100 * _FRAMES)
         try:
             if self._has_hooks("body", definition) and not self._in_hook:
                 with self.cycle("body", text=text, definition=definition, file=definition.file,
@@ -1118,6 +1166,10 @@ class Execute:
             raise DefException(f"in '{self._display_text(text)}': {type(error).__name__}: {error}")
         finally:
             self._answers, self._call_indent, self._scope_base, self._scope_levels = outer
+            if counted:
+                self._depth -= 1
+            if limit is not None:
+                sys.setrecursionlimit(limit)
 
     def _body(self, definition: Definition, arguments: list, text: str, places: Optional[dict] = None):
         """Run a prepared language body under the one def-lang kernel."""
@@ -1180,9 +1232,9 @@ class Execute:
         return result
 
     def _display_text(self, text: str) -> str:
-        """Show a def-lang body's written arguments in an error, not the names its
-        template uses for them (`listen on 5`, not `listen on A0`). Only the body
-        running now applies: a nested call has its own arguments and its own names."""
+        """Show the values a def-lang body was given in an error, as they are now, not the
+        names its template uses for them (`listen on 5`, not `listen on A0`). Only the
+        body running now applies: a nested call has its own arguments and its own names."""
         if not self._display:
             return text
         names = self._display[-1]
@@ -1192,11 +1244,11 @@ class Execute:
         # a quoted "A0" in def-lang source is a text, not the argument named A0.
         # Single quotes are not skipped: error messages wrap their text in them.
         pattern = re.compile(r'(?P<quote>"(?:\\.|[^"\\])*")|(?<!\w)(?P<name>' + alternatives + r')(?!\w)')
-        return pattern.sub(lambda match: match.group("quote") or names[match.group("name")], text)
+        return pattern.sub(lambda match: match.group("quote") or as_code(names[match.group("name")]), text)
 
     @contextlib.contextmanager
     def display_values(self, names: dict):
-        """Bind argument names to the words written at a call, for errors in its body."""
+        """Bind argument names to the values given at a call, for errors in its body."""
         self._display.append(names)
         try:
             yield
