@@ -95,7 +95,7 @@ limit boundary overhead.
 | `BodyHost` member | What it does |
 |---|---|
 | `argument(index)` | The bound argument `index`. |
-| `answer` | The current answer; can be set. |
+| `answer` | The answer the running line can read, an error if none; can be set. |
 | `get_variable(name)`, `set_variable(name, value)` | Read and write a variable. |
 | `run(phrase)` | Run one phrase in the current scope; gives its answer. |
 | `run_lines(lines)` | Run lines in the current call context. |

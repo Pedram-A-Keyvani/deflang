@@ -83,7 +83,8 @@ Two things to notice:
 - Variables don't follow indentation: `n` is the file's variable, so any line below can
   use it.
 
-Try changing `>` to `<`, then add another question under `say "big"`.
+Try changing `>` to `<`, then add another question after `say "big"`, on the same level,
+with a line indented under it.
 
 ---
 

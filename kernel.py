@@ -10,7 +10,7 @@ and everything else the interpreter has. A Python body reads and changes it as s
     kernel["variables"]            what the running code sees (see values.Variables)
     kernel["file"]                 the file running now
     kernel["program"]              the program's folder
-    kernel["answer"]               the last question's answer
+    kernel["answer"]               the answer the running line can read; an error if none
     kernel["store"]["web"]         a library's own state, made on first use
 
 What the interpreter does stays a method: self.run(text), self.say(value).

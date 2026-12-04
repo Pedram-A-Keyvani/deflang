@@ -309,8 +309,10 @@ def _replay_file(execute: Execute, path: Optional[Path]):
     path = Path(path)
     saved = (execute._answers, execute._variables, execute._call_indent, execute._call_comment,
              execute._entries, execute._acting, execute._scope_base, execute._scope_levels,
-             execute._current_def, execute._current_entry, execute._line_number)
+             execute._current_def, execute._current_entry, execute._line_number,
+             execute._before, execute._answer, execute._first)
     execute._answers = []
+    execute._before = execute._answer = execute._first = None
     execute._call_indent = execute._call_comment = None
     execute._entries, execute._acting = [], False
     execute._scope_base, execute._scope_levels = (), []
@@ -325,7 +327,8 @@ def _replay_file(execute: Execute, path: Optional[Path]):
         execute._import_dirs.pop()
         (execute._answers, execute._variables, execute._call_indent, execute._call_comment,
          execute._entries, execute._acting, execute._scope_base, execute._scope_levels,
-         execute._current_def, execute._current_entry, execute._line_number) = saved
+         execute._current_def, execute._current_entry, execute._line_number,
+         execute._before, execute._answer, execute._first) = saved
 
 
 def run_lines(execute: Execute, lines: List[Tuple], output=None):

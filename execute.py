@@ -71,9 +71,9 @@ class Execute:
         # lines that run for an entry's `does` (and what they call): they run even while
         # `check` reads or a file is read again, since they decide how lines are read
         self._acting = False
-        # the answer of the last line on each level: a line one level deeper runs
-        # only if it is True (see _run_at)
-        self._answers: list = []
+        # the answer each level's last line left (see _run_at); None while a body runs
+        # phrases, which are part of the line running now
+        self._answers: Optional[list] = []
         # the scopes of the lines being read (`in the scope of web/http`: a statement's
         # self["entry"]["scope"]): where several files define the same phrase, the one in
         # scope is read. _scope_base lasts while these lines run; each of _scope_levels,
@@ -124,7 +124,9 @@ class Execute:
         self._place(None)["argument"] = "A"
         self._display.clear()
         self._variables = Variables(None, self._place(None), self.kernel["shared"])
-        self._answer = None
+        # self["answer"]: _answer is what the running line set, _before what it can
+        # read of the line before it; _first is what the first of run_lines' lines reads
+        self._answer = self._before = self._first = None
 
     def register_body_adapter(self, language: str, adapter: BodyAdapter, *, replace: bool = False):
         """Register a body-language adapter without adding another def-lang kernel."""
@@ -259,7 +261,9 @@ class Execute:
         if key == "program":
             return self.program_dir or (self._import_dirs[-1] if self._import_dirs else Path(os.getcwd()))
         if key == "answer":
-            return self._answer
+            if (value := self._readable()) is None:
+                raise DefException('"answer" is not defined: no line before this one left one')
+            return value
         if key == "mode":
             return "checking" if self.checking else "reloading" if self.reloading else "running"
         if key == "entry":
@@ -322,6 +326,24 @@ class Execute:
 
     # ------------------------------------------------------------ statements
 
+    def _readable(self):
+        """The answer the running line can read, or None."""
+        return self._before if self._answer is None else self._answer
+
+    @contextlib.contextmanager
+    def _own_answer(self):
+        """What runs inside starts without an answer. One it leaves is the running line's."""
+        outer = self._before, self._answer, self._first
+        self._before = self._answer = self._first = None
+        left = None
+        try:
+            yield
+            left = self._answer
+        finally:
+            self._before, self._answer, self._first = outer
+            if left is not None:
+                self._answer = left
+
     def run(self, code: str, hooks=()):
         """Run one line. `hooks` are the cycles a modifier on this line turned on;
         a build's replay supplies them again from the line it recorded."""
@@ -364,31 +386,39 @@ class Execute:
         return lead.replace("\t", " " * self._indent) + line[len(lead):]
 
     def _run_at(self, line: str, level: int, hooks=()):
-        """Run a line of `level`. A line belongs to the last line one level up, and runs
-        only if that line ran and left self["answer"] True. Before it runs, self["answer"]
-        is the answer of the last line on its own level, so a def like `otherwise ?`
-        turns around its neighbor's answer, not a deeper line's."""
+        """Run a line of `level`. A line belongs to the last line one level up, which must
+        have left an answer, and runs only if it is True. The line can read the answer
+        the line before it on its level left. Afterwards its level keeps only the answer
+        it set itself, and deeper levels keep none. A phrase a body runs is no line of
+        its own: it reads and sets the answer of the line running now."""
         answers = self._answers
         # a scope lasts for the lines under its line: a line on its level, or above, ends it
         self._scope_levels = [scope for scope in self._scope_levels if scope[0] < level]
-        if level > len(answers):
+        if level > len(answers or ()):
             raise DefException(f"indented line with no line above it to belong to: {line}")
+        if answers is None:
+            return self._line(line, level, hooks)[0]
         if level:
             above = answers[level - 1]
             if above is None:
-                raise DefException(f"indented line, but the line above it gave no answer (self['answer'] is None): {line}")
+                raise DefException(f"indented line, but the line above it left no answer: {line}")
             if above is not True and not self.checking:
                 del answers[level:]
                 answers.append(False)  # skipped: the lines below it are skipped too
                 return None
+        outer = self._before, self._answer
         if level < len(answers):
-            self._answer = answers[level]
-        elif level:
-            self._answer = answers[level - 1]
+            self._before = answers[level]
+        else:
+            self._before = None if level else self._first
+        self._answer = None
         result, statement = self._line(line, level, hooks)
-        if not statement:
+        if statement:
+            self._before, self._answer = outer  # a statement leaves the answers as they are
+        else:
             del answers[level:]
             answers.append(self._answer)
+            self._before = None
         return result
 
     def _compiled_line(self, line: str, kind: str):
@@ -820,13 +850,14 @@ class Execute:
         """Run the lines of the file at path, as that file: its folder for imports, its defs marked as its."""
         self._file_times[path] = path.stat().st_mtime_ns
         saved = (self._answers, self._variables, self._call_indent, self._call_comment, self._entries, self._acting,
-                 self._scope_base, self._scope_levels)
+                 self._scope_base, self._scope_levels, self._before, self._answer, self._first)
         # each file starts as if it said `argument is A`, `comment is //` and `indent 4`,
         # with variables of its own, in no scope
         place = self._place(path)
         place.update({key: value for key, value in new_place().items() if key in ("comment", "argument", "indent")})
         self._answers, self._call_indent, self._call_comment, self._entries, self._acting = [], None, None, [], False
         self._scope_base, self._scope_levels = (), []
+        self._before = self._answer = self._first = None
         self._variables = Variables(path, place, self.kernel["shared"])
         self._import_dirs.append(path.parent)
         self._import_files.append(path)
@@ -871,7 +902,7 @@ class Execute:
             self._import_dirs.pop()
             self._import_files.pop()
             (self._answers, self._variables, self._call_indent, self._call_comment, self._entries, self._acting,
-             self._scope_base, self._scope_levels) = saved
+             self._scope_base, self._scope_levels, self._before, self._answer, self._first) = saved
             self._current_def = None
             if self.compiling:
                 self.compiled_lines.append(("leave", "", path, 0))
@@ -1067,11 +1098,11 @@ class Execute:
         """A Python body itself; another language's body by that language's `does`, which
         acts on it (self["entry"]: its body, its values, ...). The definition's value is
         what that `does` gives, or else the body it leaves."""
-        # the lines a def runs have levels of their own; its answer still comes out. They
+        # the phrases a body runs are part of the calling line (run_lines starts lines). They
         # are in the scope of the line that calls it (a Python body may run its words),
         # until they get variables of their own (see own_variables)
         outer = self._answers, self._call_indent, self._scope_base, self._scope_levels
-        self._answers, self._call_indent = [], DEFAULT_INDENT
+        self._answers, self._call_indent = None, DEFAULT_INDENT
         self._scope_base, self._scope_levels = self._scopes_now(), []
         try:
             if self._has_hooks("body", definition) and not self._in_hook:
@@ -1112,11 +1143,14 @@ class Execute:
     def run_lines(self, text: str, definition: Optional[Definition] = None):
         """Run lines the way a file's lines run: each on its level, comments skipped, a line
         one level deeper only if the line above it left self["answer"] True. With the
-        indent and comment marker `definition` was written with (else 4 and //). Gives the
-        value of the last line that had one."""
+        indent and comment marker `definition` was written with (else 4 and //). The first
+        line can read the answer the running line can; what the last line of level 0
+        leaves is set by the running line. Gives the value of the last line that had one."""
         # the definition or entry being written stays so: these lines are no part of it
         outer = (self._answers, self._call_indent, self._call_comment, self._entries, self._current_def,
                  self._current_entry, self._acting, self._scope_base, self._scope_levels)
+        answer = self._before, self._answer, self._first
+        first, left = self._readable(), None
         self._current_def = self._current_entry = None
         # in the scope they run in; a scope they set lasts for their lines under it
         self._scope_base, self._scope_levels = self._scopes_now(), []
@@ -1126,7 +1160,7 @@ class Execute:
         if self._entries and self._entries[-1]["kind"] == "language":
             # the lines a language runs act for the entry around it, not for the language
             self._entries = self._entries[:-1]
-        self._answers = []
+        self._answers, self._first = [], first
         self._call_indent = definition.indent if definition is not None else DEFAULT_INDENT
         self._call_comment = definition.comment if definition is not None else DEFAULT_COMMENT
         result = None
@@ -1136,7 +1170,11 @@ class Execute:
                 value = self.run(line, hooks)
                 if value is not None:
                     result = value
+            left = self._answers[0] if self._answers else None
         finally:
+            self._before, self._answer, self._first = answer
+            if left is not None:
+                self._answer = left
             (self._answers, self._call_indent, self._call_comment, self._entries, self._current_def,
              self._current_entry, self._acting, self._scope_base, self._scope_levels) = outer
         return result
@@ -1170,9 +1208,9 @@ class Execute:
         """Lines run inside get variables of their own, on top of `file`'s (by default
         the file of the lines running now): what they set is gone afterwards, except the
         shared variables that file uses. A def call has this with the file the def was
-        made in; the web server gives one to each request. They are in no scope: they
-        are that file's lines, not the caller's. `hooks` are the def's scope hooks, given
-        by the line that created that def."""
+        made in; the web server gives one to each request. They start without an answer,
+        and are in no scope: they are that file's lines, not the caller's. `hooks` are the
+        def's scope hooks, given by the line that created that def."""
         outer = self._variables, self._answers, self._scope_base, self._scope_levels
         file = self._variables.file if file is _SAME else file
         variables = Variables(file, self._place(file), self.kernel["shared"], own={})
@@ -1182,17 +1220,19 @@ class Execute:
             hooks = getattr(self._entries[-1].get("definition"), "hooks", ()) or ()
         if self._has_hooks("scope", None, hooks) and not self._in_hook:
             with self.cycle("scope", file=file, text=None, variables=variables, hooks=hooks):
-                self._variables, self._answers = variables, []
+                self._variables, self._answers = variables, None
                 self._scope_base, self._scope_levels = (), []
                 try:
-                    yield self._variables
+                    with self._own_answer():
+                        yield self._variables
                 finally:
                     self._variables, self._answers, self._scope_base, self._scope_levels = outer
         else:
-            self._variables, self._answers = variables, []
+            self._variables, self._answers = variables, None
             self._scope_base, self._scope_levels = (), []
             try:
-                yield self._variables
+                with self._own_answer():
+                    yield self._variables
             finally:
                 self._variables, self._answers, self._scope_base, self._scope_levels = outer
 

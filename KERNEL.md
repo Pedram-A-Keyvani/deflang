@@ -37,8 +37,21 @@ Use these sections as a reference:
 | expression | anything else | `say 2 + 3` |
 
 An indented body or field block starts one level in and ends at the next line of
-level 0. Elsewhere an indented line belongs to the line one level above, and runs only
-if that line ran and left `self["answer"]` `True`.
+level 0. Elsewhere an indented line belongs to the line one level above, which must have
+left an answer, and runs only if that line ran and the answer is `True`.
+
+An answer lasts for one more line. There is none until a line sets one:
+
+- A line can read the answer the line before it on its level left.
+- After a line, its level keeps only the answer that line set itself.
+- A line's indented lines start without an answer.
+- A statement, a comment and an empty line leave the answers as they are.
+- A phrase a body runs is part of the line running now.
+- The first line a `def[written]` runs can read what the calling line can; an
+  ordinary `def`, like anything with variables of its own, starts without an answer.
+  Either way, what its last line of level 0 left is set by the calling line.
+
+Reading `self["answer"]` when there is none is an error.
 
 The reader classifies a line from its start, in this order:
 
@@ -116,7 +129,7 @@ kernel = {
   "variables":   the running code's: its def call's own, its file's, its shared names
   "file":        the file running now
   "program":     the program's folder
-  "answer":      the last question's answer
+  "answer":      the answer the running line can read (see section 2.1)
   "store":       { LIBRARY: {...} },  # a library's own state, made on first use
   "cycle":       the cycle running now, or None (see section 5)
 }
