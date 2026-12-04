@@ -16,7 +16,7 @@ from deflang.exception import DefException
 from deflang.language import _literal_words
 from deflang.values import Code, Line, parse_number
 
-IR_VERSION = 2
+IR_VERSION = 3
 PHRASE_INDEX_RULE = "required-words-as-case-sensitive-substrings"
 ENTRY_KINDS = ("language", "flag", "modifier", "statement")
 _NO_FILE_FILTER = object()
@@ -426,11 +426,16 @@ def _validate_body(body, definition_count: int) -> None:
     lines = body.get("lines")
     if not isinstance(lines, list) or not lines:
         raise invalid
-    waiting = []
-    for line in lines:
+    waiting, below = [], list(lines)
+    while below:
+        line = below.pop()
         if not isinstance(line, dict) or type(line.get("text")) is not str:
             raise invalid
         waiting.append(line.get("tree"))
+        if "lines" in line:
+            if not isinstance(line["lines"], list) or not line["lines"]:
+                raise invalid
+            below += line["lines"]
     while waiting:
         node = waiting.pop()
         if not isinstance(node, dict):

@@ -20,7 +20,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use crate::input::{Expression, Function, Program};
+use crate::input::{Expression, Function, Line, Make, Program};
 use crate::types::{self as kind, only, Instance, Kinds, Types};
 
 const NONE: i64 = 0;
@@ -34,6 +34,11 @@ const APPEND: u64 = 34;
 const LITERAL: u64 = 36;
 const ASK: u64 = 37;
 const ASK_MANY: u64 = 38;
+
+// an answer: none, or a truth
+const UNANSWERED: i64 = 0;
+const FALSE: i64 = 1;
+const TRUE: i64 = 2;
 
 /// Calls inside calls before a program is taken never to finish.
 const DEEPEST: i64 = 10_000;
@@ -97,6 +102,8 @@ struct Runtime {
     truth: FuncId,
     say: FuncId,
     result: FuncId,
+    unanswered: FuncId,
+    fail: FuncId,
 }
 
 fn signature(module: &ObjectModule, takes: usize, gives: usize) -> Signature {
@@ -134,14 +141,18 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         truth: import("rt_truth", 1, 1)?,
         say: import("rt_say", 1, 0)?,
         result: import("rt_result", 1, 0)?,
+        unanswered: import("rt_unanswered", 0, 0)?,
+        fail: import("rt_fail", 1, 0)?,
     };
 
     let types = Types::infer(program)?;
+    let leaves = kind::leaving(program);
     let mut functions = Vec::new();
     for (number, instance) in types.instances.iter().enumerate() {
         let writes = program.functions[instance.function].writes.contains(&true);
         let takes = 1 + instance.parameters.iter().map(|kinds| passed(*kinds)).sum::<usize>() + writes as usize;
-        let signature = signature(&module, takes, returned(instance.result));
+        // a def that can leave its caller an answer gives it after its value
+        let signature = signature(&module, takes, returned(instance.result) + leaves[instance.function] as usize);
         let id = module.declare_function(&format!("dl_def_{number}"), Linkage::Local, &signature).map_err(error)?;
         functions.push((id, signature));
     }
@@ -178,7 +189,8 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         {
             let builder = FunctionBuilder::new(&mut context.func, &mut shared);
             let mut writer = Writer { module: &mut module, builder, runtime: &runtime, types: &types, program, functions: &ids, instance,
-                                      texts, imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), loops: Vec::new(), depth: None, gives: instance.result, back: None, is_main };
+                                      texts, imported: HashMap::new(), variables: Vec::new(), parameters: Vec::new(), loops: Vec::new(), depth: None, gives: instance.result, back: None, is_main,
+                                      leaves: &leaves, leaving: !is_main && leaves[instance.function], before: None, answer: None, known: HashMap::new() };
             if is_main {
                 writer.main(body, tables, program.tables.len())?;
             } else {
@@ -193,9 +205,33 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
     module.finish().emit().map_err(error)
 }
 
+/// The variables some line needs to know whether a line has set.
+fn asked(lines: &[Line]) -> Vec<usize> {
+    fn walk(expression: &Expression, found: &mut Vec<usize>) {
+        found.extend(expression.asks_whether_set());
+        expression.parts().into_iter().for_each(|part| walk(part, found));
+    }
+    fn all(lines: &[Line], found: &mut Vec<usize>) {
+        for line in lines {
+            walk(&line.code, found);
+            if let Some((_, under)) = &line.under {
+                all(under, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    all(lines, &mut found);
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// A def small enough to write where it is called: one line that only works on its
 /// arguments, so it calls nothing and sets nothing.
 fn small(function: &Function) -> bool {
+    if function.lines.iter().any(|line| line.under.is_some()) {
+        return false;
+    }
     fn size(expression: &Expression) -> Option<usize> {
         Some(match expression {
             Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => 1,
@@ -203,7 +239,7 @@ fn small(function: &Function) -> bool {
             _ => return None,
         })
     }
-    function.lines.len() == 1 && function.variables == function.parameters && size(&function.lines[0]).is_some_and(|size| size <= 16)
+    function.lines.len() == 1 && function.variables == function.parameters && size(&function.lines[0].code).is_some_and(|size| size <= 16)
 }
 
 struct Writer<'a, 'b> {
@@ -223,6 +259,11 @@ struct Writer<'a, 'b> {
     gives: Kinds, // what the function being written returns
     back: Option<Value>, // where it leaves the arguments it sets
     is_main: bool,
+    leaves: &'a [bool], // which functions can leave their caller an answer
+    leaving: bool,      // whether the function being written can
+    before: Option<Value>,    // what the line being written can read of the line before
+    answer: Option<Variable>, // what it has set itself, where it can set one
+    known: HashMap<usize, Variable>, // for variables that may be unset: 1 once a line sets one
 }
 
 impl Writer<'_, '_> {
@@ -339,6 +380,10 @@ impl Writer<'_, '_> {
             self.release(old);
         }
         self.store(slots, value);
+        if let Some(known) = self.known.get(&number).copied() {
+            let set = self.constant(1);
+            self.builder.def_var(known, set);
+        }
         let named: Vec<Loop> = self.loops.iter().filter(|each| each.variable == number).copied().collect();
         for each in named {
             let stored = self.load(slots);
@@ -423,7 +468,8 @@ impl Writer<'_, '_> {
             self.builder.ins().return_(&[one]);
         } else {
             let failed = self.failed();
-            self.give(failed);
+            let none = self.constant(UNANSWERED);
+            self.give(failed, none);
         }
     }
 
@@ -435,10 +481,14 @@ impl Writer<'_, '_> {
         self.builder.switch_to_block(fine);
     }
 
-    /// Return `value` from a def.
-    fn give(&mut self, value: Triple) {
-        let words = [value.0, value.1, value.2];
-        self.builder.ins().return_(&words[..returned(self.gives)]);
+    /// Return `value` from a def, and the answer it leaves where it can leave one.
+    fn give(&mut self, value: Triple, answer: Value) {
+        let mut words = vec![value.0, value.1, value.2];
+        words.truncate(returned(self.gives));
+        if self.leaving {
+            words.push(answer);
+        }
+        self.builder.ins().return_(&words);
     }
 
     fn start(&mut self, body: &Function) {
@@ -479,6 +529,33 @@ impl Writer<'_, '_> {
             self.store(slots, value);
             self.variables.push(slots);
         }
+        for number in asked(&body.lines) {
+            let known = self.builder.declare_var(WORD);
+            let given = self.constant((number < self.parameters.len()) as i64);
+            self.builder.def_var(known, given);
+            self.known.insert(number, known);
+        }
+    }
+
+    /// Go on in a new block where a line has set variable `number`, elsewhere in the
+    /// returned one.
+    fn if_set(&mut self, number: usize) -> Result<cranelift_codegen::ir::Block, String> {
+        let known = *self.known.get(&number).ok_or_else(|| error("a variable not seen to be asked about"))?;
+        let set = self.builder.use_var(known);
+        Ok(self.branch(set))
+    }
+
+    /// Variable `number` becomes an empty list where no line has set it.
+    fn make_list(&mut self, number: usize, site: u64) -> Result<(), String> {
+        let unset = self.if_set(number)?;
+        let join = self.builder.create_block();
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(unset);
+        let list = self.word(LITERAL, site, &[], kind::LIST);
+        self.assign(number, list)?;
+        self.builder.ins().jump(join, &[]);
+        self.builder.switch_to_block(join);
+        Ok(())
     }
 
     /// A def: its value is the value of the last line that has one.
@@ -486,28 +563,12 @@ impl Writer<'_, '_> {
         self.start(body);
         // an earlier line's value is held until a later one replaces it, so the slot
         // takes every line's kinds, not only those the def can end with
-        let mut held = self.gives;
-        for line in &body.lines {
-            held |= self.kinds_of(line)? & !kind::NONE;
-        }
+        let held = self.gives | self.line_kinds(&body.lines)?;
         let result = self.slots(held);
         let nothing = self.triple(NONE, 0);
         self.store(result, nothing);
-        for line in &body.lines {
-            let value = self.expression(line)?;
-            if value.3 & kind::NONE == 0 {
-                self.replace_result(result, value);
-            } else if value.3 != kind::NONE {
-                let has_none = self.is(value.0, NONE);
-                let done = self.builder.create_block();
-                let keep = self.builder.create_block();
-                self.builder.ins().brif(has_none, done, &[], keep, &[]);
-                self.builder.switch_to_block(keep);
-                self.replace_result(result, value);
-                self.builder.ins().jump(done, &[]);
-                self.builder.switch_to_block(done);
-            }
-        }
+        let unanswered = self.constant(UNANSWERED);
+        let answer = self.block(&body.lines, unanswered, Some(result))?;
         // the arguments it sets go back to the caller; what the others hold ends here
         for number in 0..body.variables {
             let slots = self.variable(number)?;
@@ -524,8 +585,114 @@ impl Writer<'_, '_> {
             }
         }
         let value = self.load(result);
-        self.give(value);
+        self.give(value, answer);
         Ok(())
+    }
+
+    /// The kinds the lines, and the lines under them, can give besides nothing.
+    fn line_kinds(&self, lines: &[Line]) -> Result<Kinds, String> {
+        let mut kinds = 0;
+        for line in lines {
+            kinds |= self.kinds_of(&line.code)? & !kind::NONE;
+            if let Some((_, under)) = &line.under {
+                kinds |= self.line_kinds(under)?;
+            }
+        }
+        Ok(kinds)
+    }
+
+    /// The lines of one level. `held` is what the first can read; each leaves its level
+    /// only the answer it set itself. A def's lines give `result` its value, the
+    /// program's show theirs. Gives what the last line left.
+    fn block(&mut self, lines: &[Line], mut held: Value, result: Option<Slots>) -> Result<Value, String> {
+        for line in lines {
+            let outer = (self.before, self.answer);
+            self.before = Some(held);
+            self.answer = None;
+            if kind::sets(&line.code, self.leaves) {
+                let answer = self.builder.declare_var(WORD);
+                let none = self.constant(UNANSWERED);
+                self.builder.def_var(answer, none);
+                self.answer = Some(answer);
+            }
+            let value = self.expression(&line.code)?;
+            match result {
+                Some(result) => self.keep_result(result, value),
+                None => {
+                    let address = self.spill(&[value]);
+                    self.call(self.runtime.result, &[address]);
+                    self.release(value);
+                }
+            }
+            held = match self.answer {
+                Some(answer) => self.builder.use_var(answer),
+                None => self.constant(UNANSWERED),
+            };
+            (self.before, self.answer) = outer;
+            if let Some((message, under)) = &line.under {
+                self.under(held, *message, under, result)?;
+            }
+        }
+        Ok(held)
+    }
+
+    /// The lines under a line that left `answer`.
+    fn under(&mut self, answer: Value, message: u64, lines: &[Line], result: Option<Slots>) -> Result<(), String> {
+        let none = self.is(answer, UNANSWERED);
+        let answered = self.branch(none);
+        self.rarely();
+        let text = self.text(message);
+        self.call(self.runtime.fail, &[text.1]);
+        self.give_up();
+        self.builder.switch_to_block(answered);
+        let holds = self.is(answer, TRUE);
+        let done = self.branch(holds);
+        let unanswered = self.constant(UNANSWERED);
+        self.block(lines, unanswered, result)?;
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+        Ok(())
+    }
+
+    /// A line's value replaces the def's, if it has one.
+    fn keep_result(&mut self, result: Slots, value: Triple) {
+        if value.3 & kind::NONE == 0 {
+            self.replace_result(result, value);
+        } else if value.3 != kind::NONE {
+            let has_none = self.is(value.0, NONE);
+            let done = self.builder.create_block();
+            let keep = self.builder.create_block();
+            self.builder.ins().brif(has_none, done, &[], keep, &[]);
+            self.builder.switch_to_block(keep);
+            self.replace_result(result, value);
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(done);
+        }
+    }
+
+    /// The running line sets its answer.
+    fn set_answer(&mut self, answer: Value) -> Result<(), String> {
+        let variable = self.answer.ok_or_else(|| error("a line that was not seen to set an answer"))?;
+        self.builder.def_var(variable, answer);
+        Ok(())
+    }
+
+    /// `is not ?`: the opposite of the answer the line can read.
+    fn is_not(&mut self) -> Result<(), String> {
+        let variable = self.answer.ok_or_else(|| error("a line that was not seen to set an answer"))?;
+        let own = self.builder.use_var(variable);
+        let before = self.before.ok_or_else(|| error("no line"))?;
+        let unset = self.is(own, UNANSWERED);
+        let read = self.builder.ins().select(unset, before, own);
+        let none = self.is(read, UNANSWERED);
+        let answered = self.branch(none);
+        self.rarely();
+        self.call(self.runtime.unanswered, &[]);
+        self.give_up();
+        self.builder.switch_to_block(answered);
+        let both = self.constant(FALSE + TRUE);
+        let opposite = self.builder.ins().isub(both, read);
+        self.set_answer(opposite)
     }
 
     fn replace_result(&mut self, result: Slots, value: Triple) {
@@ -546,12 +713,8 @@ impl Writer<'_, '_> {
         let global = self.module.declare_data_in_func(self.texts, self.builder.func);
         let texts = self.builder.ins().symbol_value(pointer, global);
         self.call(self.runtime.init, &[address, length, texts]);
-        for line in &body.lines {
-            let value = self.expression(line)?;
-            let address = self.spill(&[value]);
-            self.call(self.runtime.result, &[address]);
-            self.release(value);
-        }
+        let unanswered = self.constant(UNANSWERED);
+        self.block(&body.lines, unanswered, None)?;
         for number in 0..body.variables {
             let slots = self.variable(number)?;
             let value = self.load(slots);
@@ -575,6 +738,21 @@ impl Writer<'_, '_> {
             Expression::Float(bits) => self.triple(FLOAT, *bits),
             Expression::Text(index) => self.text(*index),
             Expression::Variable(number) => self.read(*number)?,
+            Expression::Maybe(number, message) => {
+                let unset = self.if_set(*number)?;
+                let set = self.builder.current_block().unwrap();
+                self.builder.switch_to_block(unset);
+                self.rarely();
+                let text = self.text(*message);
+                self.call(self.runtime.fail, &[text.1]);
+                self.give_up();
+                self.builder.switch_to_block(set);
+                self.read(*number)?
+            }
+            Expression::Listed(number, site) => {
+                self.make_list(*number, *site)?;
+                self.read(*number)?
+            }
             Expression::Ask(number, site, name) => {
                 let name = self.text(*name);
                 let value = self.word(ASK, *site, &[name], kind::ASKED);
@@ -606,6 +784,19 @@ impl Writer<'_, '_> {
                 self.release(value);
                 self.triple(NONE, 0)
             }
+            Expression::Question(value) => {
+                let value = self.expression(value)?;
+                let truth = self.truth(value);
+                let holds = self.builder.ins().icmp_imm_s(IntCC::NotEqual, truth, 0);
+                let (yes, no) = (self.constant(TRUE), self.constant(FALSE));
+                let answer = self.builder.ins().select(holds, yes, no);
+                self.set_answer(answer)?;
+                self.triple(NONE, 0)
+            }
+            Expression::IsNot => {
+                self.is_not()?;
+                self.triple(NONE, 0)
+            }
             Expression::Operate(operation, site, a, b) => {
                 let a = self.expression(a)?;
                 let b = self.expression(b)?;
@@ -618,12 +809,16 @@ impl Writer<'_, '_> {
                 values.into_iter().for_each(|value| self.release(value));
                 result
             }
-            Expression::Append(number, create, site, value) => {
+            Expression::Append(number, make, site, value) => {
                 let value = self.expression(value)?;
                 let value = self.keep(value);
-                if *create {
-                    let list = self.word(LITERAL, *site, &[], kind::LIST);
-                    self.assign(*number, list)?;
+                match make {
+                    Make::Never => {}
+                    Make::Always => {
+                        let list = self.word(LITERAL, *site, &[], kind::LIST);
+                        self.assign(*number, list)?;
+                    }
+                    Make::IfUnset => self.make_list(*number, *site)?,
                 }
                 let slots = self.variable(*number)?;
                 let list = self.load(slots);
@@ -661,9 +856,9 @@ impl Writer<'_, '_> {
                 let mut values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
                 // a variable is read when the call is made: a later argument may set it
                 for (value, argument) in values.iter_mut().zip(arguments) {
-                    if let Expression::Variable(number) = argument {
+                    if let Some(number) = argument.variable() {
                         self.release(*value);
-                        *value = self.read(*number)?;
+                        *value = self.read(number)?;
                     }
                 }
                 let depth = match self.depth {
@@ -682,7 +877,7 @@ impl Writer<'_, '_> {
                 let number = self.types.instance(*function, &kinds).ok_or_else(|| error("a call whose kinds were not seen"))?;
                 let body = &self.program.functions[*function];
                 if small(body) {
-                    return self.inline(number, &body.lines[0], values);
+                    return self.inline(number, &body.lines[0].code, values);
                 }
                 let deeper = self.builder.ins().iadd_imm_s(depth, 1);
                 let mut given = vec![deeper];
@@ -699,20 +894,29 @@ impl Writer<'_, '_> {
                 let back = body.writes.contains(&true).then(|| self.spill(&values));
                 given.extend(back);
                 let gave = self.call(self.functions[number], &given);
-                let y = match gave.get(2) {
+                let y = match gave.get(2).filter(|_| returned(result) > 2) {
                     Some(y) => *y,
                     None => self.constant(0),
                 };
                 let value = Triple(gave[0], gave[1], y, result);
                 self.check(value);
+                if self.leaves[*function] {
+                    // an answer it left is set by this line
+                    let left = gave[returned(result)];
+                    let variable = self.answer.ok_or_else(|| error("a line that was not seen to set an answer"))?;
+                    let own = self.builder.use_var(variable);
+                    let none = self.is(left, UNANSWERED);
+                    let answer = self.builder.ins().select(none, own, left);
+                    self.set_answer(answer)?;
+                }
                 if let Some(back) = back {
                     let types = self.types;
                     for (position, argument) in arguments.iter().enumerate().filter(|(position, _)| body.writes[*position]) {
                         let address = self.builder.ins().iadd_imm_s(back, 24 * position as i64);
                         let left = self.fetch(address, types.instances[number].variables[position]);
-                        match argument {
-                            Expression::Variable(variable) => self.assign(*variable, left)?,
-                            _ => self.release(left),
+                        match argument.variable() {
+                            Some(variable) => self.assign(variable, left)?,
+                            None => self.release(left),
                         }
                     }
                 }
@@ -833,7 +1037,7 @@ impl Writer<'_, '_> {
     fn kinds_of(&self, expression: &Expression) -> Result<Kinds, String> {
         Ok(match expression {
             Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..)
-            | Expression::Ask(..) | Expression::AskMany(..) => kind::NONE,
+            | Expression::Ask(..) | Expression::AskMany(..) | Expression::Question(_) | Expression::IsNot => kind::NONE,
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
                 kind::word(*code, &kinds)
@@ -842,7 +1046,9 @@ impl Writer<'_, '_> {
             Expression::Int(_) => kind::INT,
             Expression::Float(_) => kind::FLOAT,
             Expression::Text(_) => kind::TEXT,
-            Expression::Variable(number) => *self.instance.variables.get(*number).ok_or_else(|| error("no such variable"))?,
+            Expression::Variable(number) | Expression::Maybe(number, _) | Expression::Listed(number, _) => {
+                *self.instance.variables.get(*number).ok_or_else(|| error("no such variable"))?
+            }
             Expression::Operate(which, _, a, b) => kind::operation(*which, self.kinds_of(a)?, self.kinds_of(b)?),
             Expression::If(_, then, otherwise) => self.kinds_of(then)? | self.kinds_of(otherwise)?,
             Expression::Call(function, _, arguments) => {

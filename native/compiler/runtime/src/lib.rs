@@ -190,6 +190,18 @@ pub unsafe extern "C" fn rt_too_deep(site: u64, parameters: *const Value) {
     set_failure(format!("'{}' never finishes (it keeps matching itself)", site_text(site, parameters)));
 }
 
+/// `is not ?` found no answer to turn around.
+#[no_mangle]
+pub extern "C" fn rt_unanswered() {
+    set_failure("\"answer\" is not defined: no line before this one left one".into());
+}
+
+/// The program stops with the message that is the text `x`.
+#[no_mangle]
+pub extern "C" fn rt_fail(x: u64) {
+    set_failure(as_text(Value { tag: TEXT, x, y: 0 }));
+}
+
 /// # Safety
 /// `given` points to a value.
 #[no_mangle]

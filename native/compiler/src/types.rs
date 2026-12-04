@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::input::{Expression, Function, Program};
+use crate::input::{Expression, Line, Make, Program};
 
 /// A set of kinds: bit n is the value tag n.
 pub type Kinds = u8;
@@ -95,6 +95,28 @@ pub fn after(result: Kinds, line: Kinds) -> Kinds {
     }
 }
 
+/// For each function, whether a call of it can leave its caller's line an answer:
+/// its last line of level 0 can set one.
+pub fn leaving(program: &Program) -> Vec<bool> {
+    let mut leaves = vec![false; program.functions.len()];
+    loop {
+        let found: Vec<bool> = program.functions.iter().map(|function| function.lines.last().is_some_and(|line| sets(&line.code, &leaves))).collect();
+        if found == leaves {
+            return leaves;
+        }
+        leaves = found;
+    }
+}
+
+/// Whether working `expression` out can set the running line's answer.
+pub fn sets(expression: &Expression, leaves: &[bool]) -> bool {
+    match expression {
+        Expression::Question(_) | Expression::IsNot => true,
+        Expression::Call(function, _, arguments) => leaves.get(*function) == Some(&true) || arguments.iter().any(|argument| sets(argument, leaves)),
+        _ => expression.parts().into_iter().any(|part| sets(part, leaves)),
+    }
+}
+
 /// One function compiled for one combination of argument kinds.
 #[derive(Clone)]
 pub struct Instance {
@@ -121,23 +143,16 @@ impl Types {
     /// Whether some def can call itself, directly or through others.
     pub fn recursive(&self, program: &Program) -> bool {
         fn calls(expression: &Expression, found: &mut Vec<usize>) {
-            match expression {
-                Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => {}
-                Expression::Ask(..) | Expression::AskMany(..) => {}
-                Expression::Say(a) | Expression::Set(_, a) | Expression::Append(_, _, _, a) => calls(a, found),
-                Expression::Word(_, _, arguments) => arguments.iter().for_each(|argument| calls(argument, found)),
-                Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => {
-                    calls(a, found);
-                    calls(b, found);
-                }
-                Expression::If(a, b, c) => {
-                    calls(a, found);
-                    calls(b, found);
-                    calls(c, found);
-                }
-                Expression::Call(function, _, arguments) => {
-                    found.push(*function);
-                    arguments.iter().for_each(|argument| calls(argument, found));
+            if let Expression::Call(function, ..) = expression {
+                found.push(*function);
+            }
+            expression.parts().into_iter().for_each(|part| calls(part, found));
+        }
+        fn lines(body: &[Line], found: &mut Vec<usize>) {
+            for line in body {
+                calls(&line.code, found);
+                if let Some((_, under)) = &line.under {
+                    lines(under, found);
                 }
             }
         }
@@ -146,7 +161,7 @@ impl Types {
             .iter()
             .map(|function| {
                 let mut found = Vec::new();
-                function.lines.iter().for_each(|line| calls(line, &mut found));
+                lines(&function.lines, &mut found);
                 found
             })
             .collect();
@@ -167,13 +182,13 @@ impl Types {
         loop {
             let mut changed = false;
             let mut main = std::mem::take(&mut types.main);
-            types.lines(program, &program.main, &mut main, &mut changed)?;
+            types.lines(program, &program.main.lines, &mut main, &mut changed)?;
             types.main = main;
             let mut number = 0;
             while number < types.instances.len() {
                 let mut instance = types.instances[number].clone();
                 let body = &program.functions[instance.function];
-                let result = types.lines(program, body, &mut instance.variables, &mut changed)?;
+                let result = types.lines(program, &body.lines, &mut instance.variables, &mut changed)?;
                 changed |= result | instance.result != types.instances[number].result;
                 types.instances[number].result |= result;
                 types.instances[number].variables = instance.variables;
@@ -185,11 +200,15 @@ impl Types {
         }
     }
 
-    fn lines(&mut self, program: &Program, body: &Function, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
+    fn lines(&mut self, program: &Program, lines: &[Line], variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
         let mut result = NONE;
-        for line in &body.lines {
-            let kinds = self.expression(program, line, variables, changed)?;
+        for line in lines {
+            let kinds = self.expression(program, &line.code, variables, changed)?;
             result = after(result, kinds);
+            if let Some((_, under)) = &line.under {
+                // the lines under it may not run: what they give only may replace it
+                result |= self.lines(program, under, variables, changed)? & !NONE;
+            }
         }
         Ok(result)
     }
@@ -209,11 +228,16 @@ impl Types {
             Expression::Int(_) => INT,
             Expression::Float(_) => FLOAT,
             Expression::Text(_) => TEXT,
-            Expression::Variable(number) => *variables.get(*number).ok_or("no such variable")?,
-            Expression::Say(value) => {
+            Expression::Variable(number) | Expression::Maybe(number, _) => *variables.get(*number).ok_or("no such variable")?,
+            Expression::Listed(number, _) => {
+                Self::set(variables, *number, LIST, changed)?;
+                variables[*number]
+            }
+            Expression::Say(value) | Expression::Question(value) => {
                 of(self, value, variables)?;
                 NONE
             }
+            Expression::IsNot => NONE,
             Expression::Set(number, value) => {
                 let kinds = of(self, value, variables)?;
                 Self::set(variables, *number, kinds, changed)?;
@@ -241,9 +265,9 @@ impl Types {
                 let kinds = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;
                 word(*code, &kinds)
             }
-            Expression::Append(number, create, _, value) => {
+            Expression::Append(number, make, _, value) => {
                 of(self, value, variables)?;
-                if *create {
+                if *make != Make::Never {
                     Self::set(variables, *number, LIST, changed)?;
                 }
                 NONE
@@ -275,9 +299,9 @@ impl Types {
                 // a variable given to a def that sets that argument gets what it leaves
                 let body = &program.functions[*function];
                 for (position, argument) in arguments.iter().enumerate() {
-                    if let (true, Expression::Variable(variable)) = (body.writes[position], argument) {
+                    if let (true, Some(variable)) = (body.writes[position], argument.variable()) {
                         let kinds = self.instances[number].variables[position];
-                        Self::set(variables, *variable, kinds, changed)?;
+                        Self::set(variables, variable, kinds, changed)?;
                     }
                 }
                 self.instances[number].result

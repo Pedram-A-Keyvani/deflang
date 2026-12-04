@@ -18,6 +18,8 @@ C compiler (`cc`, or `$CC`). `$DEFLANG_NATIVE` names another compiler binary, an
 ## What compiles
 
 - calls between `def`s whose bodies are trees (`bodies.py`);
+- questions, `A0 ?` and `is not ?`, and the lines indented under a line, in the
+  program and in `def`s, with the interpreter's rules for how long an answer lasts;
 - arithmetic and comparisons (`+ - * /`, `< > <= >= =`), `say`, `is`,
   `A0 if A1 otherwise A2`, `numbers from A0 to A1`;
 - `both A0 and A1`, `either A0 or A1`, `not A0`, `rounded`, and
@@ -54,9 +56,13 @@ the same:
 `give` fails the build when the name is more than one word, and with a check on
 each item, as in `give 3 numbers positive`.
 
-It also fails where a line would need a variable that may not exist: `add` to a
-name first used inside a loop or on one branch, `remove` from a name no line
-before sets, and reading a loop's name after the loop when nothing set it before.
+A variable that only a loop or a line under a line sets may not exist when it is
+read. The executable then stops as the interpreter does (`unknown name`), and
+`add` makes the list. The build fails where it could not do the same:
+
+- a line the interpreter would read another way without such a variable;
+- in a def, such a name, or a list it adds to or removes from first, when the
+  program sets a variable by that name: the interpreter's def reaches that one.
 
 ## Differences from the interpreter
 
@@ -92,14 +98,19 @@ Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
     functions N    N functions
     FUNCTION       the program's lines
     FUNCTION   =   ARGUMENTS, then for each 0/1 (the def sets it), VARIABLES LINES,
-                   then LINES expressions
+                   then LINES lines
+    line       =   expression, then for lines indented under it: under T LINES,
+                   then LINES lines (T: the error when it leaves no answer)
     expression =   none | bool 0/1 | int N | float BITS | text T | var V
                  | (add|sub|mul|div|lt|gt|le|ge|eq|range) SITE a b
                  | word NUMBER SITE COUNT, then COUNT expressions
-                 | append V 0/1 (make the list first) SITE item
+                 | maybe V T (a variable no line may have set; T: the error then)
+                 | listed V SITE (a variable, an empty list when no line has set it)
+                 | append V 0/1/2 (make the list: no, first, when unset) SITE item
                  | ask V SITE T (the name asked for)
                  | askmany V THEM SITE COUNT T
                  | say a | set V a | each SITE V items step | if condition then otherwise
+                 | question a | isnot
                  | call FUNCTION SITE COUNT, then COUNT expressions
 
 `range` stands only where `each` goes through it; words are numbered in

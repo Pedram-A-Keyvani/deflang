@@ -6,7 +6,7 @@ something the native compiler does, and hands that to `deflang-native`
 (native/compiler), which writes machine code and links it with the native runtime.
 
 Anything else fails the build and says where. What can be compiled today: calls
-between `def`s, the library words in WORDS, whole numbers of 64 bits, floats,
+between `def`s, lines indented under questions, the library words in WORDS, whole numbers of 64 bits, floats,
 booleans, nothing, texts, lists and tables.
 """
 import ast
@@ -21,7 +21,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from deflang.bodies import LineReader, Unsupported
+from deflang.bodies import LineReader, Unsupported, reads_the_same
 from deflang.definition import SLOT_REGEX
 from deflang.exception import DefException
 from deflang.execute import Execute
@@ -45,6 +45,9 @@ WORDS = {
                                         "STEP = 1 if END >= START else -1",
                                         "return list(range(START, END + STEP, STEP))")),
     "say A0": ("say", ("self.say(A0)",)),
+    # questions
+    "A0 ?": ("question", ('self["answer"] = bool(A0)',)),
+    "is not ?": ("is not", ('self["answer"] = not self["answer"]',)),
     "A0 is A1": ("set", ('self["variables"][A0] = kept(self.run(A1))',)),
     "A0 if A1 otherwise A2": ("if", ("return self.run(A0) if self.run(A1) else self.run(A2)",)),
     "for each A0 in A1 : A2": ("each", (
@@ -165,7 +168,8 @@ def translate(program: Path) -> str:
     execute.compiling = True
     seen = _Seen(execute)
     reader = LineReader(execute, None, seen, _value, _names_set)
-    own, applied = [], 0  # own: the program's lines to run, (where, tree)
+    own, applied = [], 0  # own: the program's lines to run, nested as in the IR
+    levels = [own]  # the list a line of each level goes into
     for number, line in enumerate(program.read_text().splitlines(), start=1):
         execute._line_number = number
         execute.run(line)
@@ -176,12 +180,19 @@ def translate(program: Path) -> str:
                 continue
             if file is None:
                 where = f"{program.name}:{number}"
-                if line[:1].isspace():
-                    raise DefException(f"{where}: not compiled yet: an indented line: {line.strip()}")
                 if _setting(execute, line.strip()):
                     continue
+                level = execute._level(execute._expand_tabs(line))
+                if level >= len(levels):
+                    raise DefException(f"{where}: not compiled yet: a line not indented under "
+                                       f"the line above it: {line.strip()}")
                 try:
-                    own.append((where, reader.read(line.strip())))
+                    read = {"where": where, "text": line.strip(), "tree": reader.read(line.strip())}
+                    del levels[level + 1:]
+                    if level and not levels[level]:
+                        levels[level - 1][-1]["lines"] = levels[level]
+                    levels[level].append(read)
+                    levels.append([])
                 except Unsupported as reason:
                     raise DefException(f"{where}: not compiled yet: this line {reason.args[0]}") from None
             else:
@@ -276,8 +287,8 @@ class _Program:
         self.waiting = []
 
     def write(self, lines: list) -> str:
-        main = _Function(self, self.of_lines, None, self.program.name, [])
-        main_code = [main.expression(tree, where) for where, tree in lines]
+        main = self.main = _Function(self, self.of_lines, None, self.program.name, [])
+        main_code = main.block(lines)
         functions = []  # (the _Function, its lines)
         while len(functions) < len(self.waiting):
             functions.append(self._function(*self.waiting[len(functions)]))
@@ -310,7 +321,7 @@ class _Program:
         prefix = self.execute._place(definition.file)["argument"]
         parameters = [f"{prefix}{n}" for n in range(len(definition.patterns[0].groupindex))]
         function = _Function(self, self.of_bodies, definition.file, name, parameters)
-        return function, [function.expression(line["tree"], name) for line in body["lines"]]
+        return function, function.block(body["lines"])
 
     def text(self, text: str) -> int:
         return self.texts.setdefault(text, len(self.texts))
@@ -364,7 +375,21 @@ def _python_tables() -> str:
 
 def _variables(expression: str) -> set:
     """The variables a written expression reads."""
-    return {int(number) for number in re.findall(r"\bvar (\d+)", expression)}
+    return {int(number) for number in re.findall(r"\b(?:var|maybe) (\d+)", expression)}
+
+
+def _variable(expression: str):
+    """The variable an argument is written as, or None."""
+    found = re.fullmatch(r"var (\d+)|maybe (\d+) \d+", expression)
+    return int(found.group(1) or found.group(2)) if found else None
+
+
+def _is_literal(name: str) -> bool:
+    try:
+        ast.literal_eval(name)
+    except (ValueError, SyntaxError):
+        return False
+    return True
 
 
 def _bits(number: float) -> int:
@@ -376,6 +401,7 @@ class _Function:
 
     def __init__(self, program: _Program, definitions: dict, file, name: str, parameters: list):
         self.program, self.name, self.parameters = program, name, parameters
+        self.file = file
         self.definitions = definitions  # what the calls in its trees name
         self.shared = program.execute._place(file)["names"]
         self.slots = {parameter: n for n, parameter in enumerate(parameters)}
@@ -386,6 +412,40 @@ class _Function:
         # argument reads, the loops around: (name, the variables its items read))
         self.calls = []
         self.loops = []
+
+    def block(self, lines: list) -> list:
+        """The lines of one level, each written with the lines under it."""
+        found = []
+        for line in lines:
+            where = line.get("where", self.name)
+            missing = self.maybe - self.set
+            written = self.expression(line["tree"], where)
+            self.reads_alike(line["text"], missing, where)
+            if "lines" in line:
+                before = set(self.set)
+                under = self.block(line["lines"])
+                self.set = before  # they may not run: nothing may count on what they set
+                # the interpreter's error when the line above left no answer
+                message = f"indented line, but the line above it left no answer: {line['lines'][0]['text']}"
+                written = " ".join([written, "under", str(self.program.text(message)), str(len(under))] + under)
+            found.append(written)
+        return found
+
+    def reads_alike(self, text: str, missing: set, where: str):
+        """The interpreter reads a line by the variables there are. Refuse a line it
+        would read another way when one of `missing` is not set."""
+        named = {name for name in missing if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text)}
+        for without in [named, *({name} for name in named)] if named else []:
+            if not reads_the_same(self.program.execute, self.file, text, self.maybe, without):
+                self.fail(where, f"this line reads another way when {', '.join(map(repr, sorted(without)))} "
+                                 f"is not set: {text}")
+
+    def own(self, name: str, where: str):
+        """A def reaches the program's variables when it has none of its own by a name,
+        which an executable's does not: refuse a name both could mean."""
+        main = self.program.main
+        if self is not main and self.file is None and name in main.maybe:
+            self.fail(where, f"{name!r} may mean the program's variable: set it in the def first")
 
     def code(self, lines: list) -> str:
         writes = ["1" if number in self.writes else "0" for number in range(len(self.parameters))]
@@ -439,7 +499,7 @@ class _Function:
         if definition.language == "def":
             values = [self.value(argument, where) for argument in arguments]
             function = self.program.function(definition, where)
-            self.calls.append((function, [int(value[4:]) if value.startswith("var ") else None for value in values], where,
+            self.calls.append((function, [_variable(value) for value in values], where,
                                [_variables(value) for value in values], tuple(self.loops)))
             return " ".join(["call", str(function), str(self.site(node["text"])), str(len(values))] + values)
         op = _word(definition)
@@ -480,25 +540,33 @@ class _Function:
         if op == "add to":
             item, name = arguments
             item = self.words(item, where)  # before the list is made
-            name, create = name["words"], name["words"] not in self.set
-            if create and name in self.maybe:
-                self.fail(where, f"{name!r} may be added to before it is set")
-            if create and self.loops:
-                self.fail(where, f"{name!r} is first added to inside a loop: set it before the loop")
-            slot = self.write(name, where) if create else self.slots[name]
-            return f"append {slot} {int(create)} {self.site(node['text'])} {item}"
+            name = name["words"]
+            if name in self.set:
+                make, slot = 0, self.slots[name]
+            else:  # the list is made here: always, or where no line has set it
+                self.own(name, where)
+                make = 2 if name in self.maybe or self.loops else 1
+                slot = self.write(name, where)
+            return f"append {slot} {make} {self.site(node['text'])} {item}"
         if op == "remove":
             item, name = arguments
             item, name = self.words(item, where), name["words"]
-            if name not in self.set:
-                self.fail(where, f"{name!r} is removed from, and no line before sets it")
-            return self.word("remove", self.site(node["text"]),
-                             [item, f"var {self.slots[name]}", f"text {self.program.text(name)}"])
+            site = self.site(node["text"])
+            if name in self.set:
+                items = f"var {self.slots[name]}"
+            else:  # not set, it has nothing to remove: the word says so
+                self.own(name, where)
+                items = f"listed {self.write(name, where)} {site}"
+            return self.word("remove", site, [item, items, f"text {self.program.text(name)}"])
         if op == "give":
             return self.give(arguments[0]["words"], self.site(node["text"]), where)
         values = [self.value(argument, where) for argument in arguments]
         if op == "say":
             return f"say {values[0]}"
+        if op == "question":
+            return f"question {values[0]}"
+        if op == "is not":
+            return "isnot"
         if op in NUMBERS:
             return self.word(op, self.site(node["text"]), values)
         return " ".join([op, str(self.site(node["text"]))] + values)
@@ -547,7 +615,10 @@ class _Function:
         if name in self.set:
             return f"var {self.slots[name]}"
         if name in self.maybe:
-            self.fail(where, f"{name!r} may be read before it is set")
+            if _is_literal(name):
+                self.fail(where, f"{name!r} may be read before it is set, and is a value too")
+            self.own(name, where)
+            return f"maybe {self.slots[name]} {self.program.text(f'unknown name {name!r}')}"
         try:
             return self.literal(ast.literal_eval(name), where)
         except (ValueError, SyntaxError):

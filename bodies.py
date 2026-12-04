@@ -15,6 +15,9 @@ A body that cannot be lowered says why; it never fails the build.
 Trees (JSON): {"literal": VALUE}, {"name": NAME},
 {"call": ID, "text": TEXT, "arguments": [ARGUMENT, ...]}, where an argument is a
 tree, {"words": TEXT, "tree": TREE or null}, or {"kept": TEXT, "file": FILE or null}.
+
+A body is a list of lines, {"text": TEXT, "tree": TREE}, and a line with lines
+indented under it has them in "lines".
 """
 import ast
 import hashlib
@@ -108,17 +111,27 @@ class _Body:
 
     def lines(self) -> list:
         found = []
+        levels = [found]  # the list a line of each level goes into
+        indent = self.definition.indent
         for number, line in enumerate(self.definition.lines()):
             text = SLOT_REGEX.sub(lambda match: self.prefix + match.group(1), line)
             if not text.strip() or text.lstrip().startswith(self.definition.comment):
                 continue
-            if text[0].isspace():
-                raise Unsupported(f"line {number + 1} is nested under another: {text.strip()}")
+            lead = text[:len(text) - len(text.lstrip())]
+            width = sum(indent if character == "\t" else 1 for character in lead)
+            level = width // indent
+            if width % indent or level >= len(levels):
+                raise Unsupported(f"line {number + 1} is not indented under the line above it: {text.strip()}")
             try:
                 tree = self.read(text.strip())
             except Unsupported as reason:
                 raise Unsupported(f"line {number + 1} {reason.args[0]}: {text.strip()}") from None
-            found.append({"text": text.strip(), "tree": tree})
+            record = {"text": text.strip(), "tree": tree}
+            del levels[level + 1:]
+            if level and not levels[level]:
+                levels[level - 1][-1]["lines"] = levels[level]
+            levels[level].append(record)
+            levels.append([])
         if not found:
             raise Unsupported("it has no lines")
         return found
@@ -191,6 +204,37 @@ class _Body:
             return None
         finally:
             self.reading.discard(words)
+
+
+def reads_the_same(execute, file, text: str, names: set, without: set) -> bool:
+    """Whether `text`, and the words it keeps, read the same with `without` of `names`
+    not set. The parser reads a line by the variables there are."""
+    def shape(node):
+        if isinstance(node, Literal):
+            return "literal", repr(node.value)
+        if isinstance(node, Name):
+            return "name", node.name
+        return "call", id(node.definition), tuple(
+            argument if isinstance(argument, Line) else words(argument) if isinstance(argument, str) else shape(argument)
+            for argument in node.arguments)
+
+    def words(text):
+        if text.strip() == outer[-1]:  # a phrase that gets all of its own words
+            return text
+        outer.append(text.strip())
+        try:
+            return text, shape(execute._parser.parse(text.strip()))
+        except DefException as error:
+            return text, str(error)
+        finally:
+            outer.pop()
+
+    found = []
+    for known in (names, names - without):
+        outer = [None]
+        with _reading(execute, file, known, False):
+            found.append(words(text))
+    return found[0] == found[1]
 
 
 def _has_tuple(value) -> bool:
