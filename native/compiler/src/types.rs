@@ -4,6 +4,7 @@
 //! a register without its tag and checks nothing.
 
 use std::collections::HashMap;
+use std::ptr;
 
 use crate::input::{Expression, Line, Make, Program};
 
@@ -117,6 +118,31 @@ pub fn sets(expression: &Expression, leaves: &[bool]) -> bool {
     }
 }
 
+/// For the C translator only: an operation gives a float only if a float or a text,
+/// which may read as one, can go into it. Nothing, a list or a table never does:
+/// the operation stops there.
+fn operation_of_numbers(which: u64, a: Kinds, b: Kinds) -> Kinds {
+    match operation(which, a, b) {
+        kinds if which <= 2 && kinds != 0 && (a | b) & (FLOAT | TEXT) == 0 => INT,
+        kinds => kinds,
+    }
+}
+
+/// What the lists and tables that can reach one another hold, for the C translator.
+/// Places a container can pass between share one of these, so what is added through
+/// one name is known under every other.
+struct Holding {
+    parent: usize, // itself, or the one this has become part of
+    items: Kinds,  // a list's items, or a table's values
+    inner: Option<usize>, // the holding of those, when they are lists or tables
+}
+
+/// The code a variable or an expression belongs to: an instance, or the program.
+pub const PROGRAM: usize = usize::MAX;
+
+/// An expression as one instance runs it.
+type At = (usize, *const Expression);
+
 /// One function compiled for one combination of argument kinds.
 #[derive(Clone)]
 pub struct Instance {
@@ -126,7 +152,28 @@ pub struct Instance {
     pub result: Kinds,
 }
 
+/// More combinations of argument kinds than this stay one general def.
+const SPLIT: u32 = 16;
+
+/// The combinations of single kinds `parameters` can be, or themselves when there
+/// are too many.
+pub fn combinations(parameters: &[Kinds]) -> Vec<Vec<Kinds>> {
+    if parameters.iter().try_fold(1u32, |all, kinds| all.checked_mul(kinds.count_ones()).filter(|all| *all <= SPLIT && *all > 0)).is_none() {
+        return vec![parameters.to_vec()];
+    }
+    parameters.iter().fold(vec![Vec::new()], |found, kinds| {
+        found.iter().flat_map(|first| (0..8).filter(|bit| kinds & (1 << bit) != 0).map(move |bit| [first.as_slice(), &[1 << bit]].concat())).collect()
+    })
+}
+
 pub struct Types {
+    split: bool, // the analysis the C translator uses, which also follows containers
+    holdings: Vec<Holding>,
+    main_holdings: Vec<usize>,
+    defs: Vec<(Vec<usize>, usize)>, // for each instance, the holdings of its variables and of its result
+    places: HashMap<At, usize>,
+    found: HashMap<At, Kinds>,
+    owner: usize,
     pub instances: Vec<Instance>,
     pub main: Vec<Kinds>, // the variables of the program's lines
     index: HashMap<(usize, Vec<Kinds>), usize>,
@@ -177,17 +224,35 @@ impl Types {
     }
 
     pub fn infer(program: &Program) -> Result<Types, String> {
-        let mut types = Types { instances: Vec::new(), main: vec![0; program.main.variables], index: HashMap::new() };
+        Types::inferred(program, false)
+    }
+
+    pub fn inferred(program: &Program, split: bool) -> Result<Types, String> {
+        let mut types = Types {
+            split,
+            holdings: Vec::new(),
+            main_holdings: Vec::new(),
+            defs: Vec::new(),
+            places: HashMap::new(),
+            found: HashMap::new(),
+            owner: PROGRAM,
+            instances: Vec::new(),
+            main: vec![0; program.main.variables],
+            index: HashMap::new(),
+        };
+        types.main_holdings = (0..program.main.variables).map(|_| types.holding()).collect();
         // kinds only grow, so going round until nothing does ends
         loop {
             let mut changed = false;
             let mut main = std::mem::take(&mut types.main);
+            types.owner = PROGRAM;
             types.lines(program, &program.main.lines, &mut main, &mut changed)?;
             types.main = main;
             let mut number = 0;
             while number < types.instances.len() {
                 let mut instance = types.instances[number].clone();
                 let body = &program.functions[instance.function];
+                types.owner = number;
                 let result = types.lines(program, &body.lines, &mut instance.variables, &mut changed)?;
                 changed |= result | instance.result != types.instances[number].result;
                 types.instances[number].result |= result;
@@ -204,6 +269,11 @@ impl Types {
         let mut result = NONE;
         for line in lines {
             let kinds = self.expression(program, &line.code, variables, changed)?;
+            if self.split && self.owner != PROGRAM {
+                // any line may be the one whose value the def gives
+                let (value, given) = (self.place(&line.code), self.defs[self.owner].1);
+                self.join(value, given, changed);
+            }
             result = after(result, kinds);
             if let Some((_, under)) = &line.under {
                 // the lines under it may not run: what they give only may replace it
@@ -220,7 +290,177 @@ impl Types {
         Ok(())
     }
 
+    // ---- what containers hold (the C translator)
+
+    fn holding(&mut self) -> usize {
+        let number = self.holdings.len();
+        self.holdings.push(Holding { parent: number, items: 0, inner: None });
+        number
+    }
+
+    fn root(&self, mut holding: usize) -> usize {
+        while self.holdings[holding].parent != holding {
+            holding = self.holdings[holding].parent;
+        }
+        holding
+    }
+
+    /// The two are the same from now on.
+    fn join(&mut self, a: usize, b: usize, changed: &mut bool) {
+        let (a, b) = (self.root(a), self.root(b));
+        if a == b {
+            return;
+        }
+        *changed = true;
+        self.holdings[b].parent = a;
+        self.holdings[a].items |= self.holdings[b].items;
+        match (self.holdings[a].inner, self.holdings[b].inner) {
+            (Some(x), Some(y)) => self.join(x, y, changed),
+            (None, inner) => self.holdings[a].inner = inner,
+            _ => {}
+        }
+    }
+
+    /// The holding of the items of `holding`.
+    fn inner(&mut self, holding: usize) -> usize {
+        let holding = self.root(holding);
+        match self.holdings[holding].inner {
+            Some(inner) => inner,
+            None => {
+                let inner = self.holding();
+                self.holdings[holding].inner = Some(inner);
+                inner
+            }
+        }
+    }
+
+    fn holds(&mut self, holding: usize, kinds: Kinds, changed: &mut bool) {
+        let holding = self.root(holding);
+        *changed |= self.holdings[holding].items | kinds != self.holdings[holding].items;
+        self.holdings[holding].items |= kinds;
+    }
+
+    fn items(&self, holding: usize) -> Kinds {
+        self.holdings[self.root(holding)].items
+    }
+
+    fn variable_holding(&self, number: usize) -> usize {
+        match self.owner {
+            PROGRAM => self.main_holdings[number],
+            owner => self.defs[owner].0[number],
+        }
+    }
+
+    /// The holding of an expression's value, in the code being gone through.
+    fn place(&mut self, expression: &Expression) -> usize {
+        if let Some(number) = expression.variable() {
+            return self.variable_holding(number);
+        }
+        let key = (self.owner, ptr::from_ref(expression));
+        match self.places.get(&key) {
+            Some(holding) => *holding,
+            None => {
+                let holding = self.holding();
+                self.places.insert(key, holding);
+                holding
+            }
+        }
+    }
+
+    /// The kinds found for an expression of `owner`; 0 if it is never reached.
+    pub fn kinds(&self, owner: usize, expression: &Expression) -> Kinds {
+        self.found.get(&(owner, ptr::from_ref(expression))).copied().unwrap_or(0)
+    }
+
+    /// What the list or table an expression of `owner` gives can hold.
+    pub fn held(&self, owner: usize, expression: &Expression) -> Kinds {
+        let holding = match expression.variable() {
+            Some(number) if owner == PROGRAM => Some(self.main_holdings[number]),
+            Some(number) => Some(self.defs[owner].0[number]),
+            None => self.places.get(&(owner, ptr::from_ref(expression))).copied(),
+        };
+        holding.map_or(0, |holding| self.items(holding))
+    }
+
+    /// Follows what an expression does with lists and tables, and narrows the kinds
+    /// it gives by what they hold. Only what the translator translates is followed.
+    fn follow(&mut self, expression: &Expression, mut kinds: Kinds, changed: &mut bool) -> Kinds {
+        match expression {
+            Expression::If(_, then, otherwise) => {
+                let value = self.place(expression);
+                for part in [then, otherwise] {
+                    let part = self.place(part);
+                    self.join(value, part, changed);
+                }
+            }
+            Expression::Set(number, value) => {
+                // `is` keeps a copy; sharing the holding only says more than needed
+                let (variable, value) = (self.variable_holding(*number), self.place(value));
+                self.join(variable, value, changed);
+            }
+            Expression::Append(number, _, _, value) => {
+                let list = self.variable_holding(*number);
+                let item = self.found.get(&(self.owner, ptr::from_ref(&**value))).copied().unwrap_or(0);
+                self.holds(list, item, changed);
+                let (inner, value) = (self.inner(list), self.place(value));
+                self.join(inner, value, changed);
+            }
+            Expression::Word(code, _, arguments) if kinds != 0 || *code == 23 => {
+                let given: Vec<Kinds> = arguments.iter().map(|argument| self.found.get(&(self.owner, ptr::from_ref(argument))).copied().unwrap_or(0)).collect();
+                let value = self.place(expression);
+                match code {
+                    // numbers from; names of, words of, split by: texts
+                    10 => self.holds(value, INT, changed),
+                    25 | 27 | 31 => self.holds(value, TEXT, changed),
+                    // a list written in the program
+                    36 => {
+                        for (argument, item) in arguments.iter().zip(&given) {
+                            self.holds(value, *item, changed);
+                            let (inner, argument) = (self.inner(value), self.place(argument));
+                            self.join(inner, argument, changed);
+                        }
+                    }
+                    // put a value in a table
+                    22 => {
+                        let table = self.place(&arguments[1]);
+                        self.holds(table, given[0], changed);
+                        let (inner, put) = (self.inner(table), self.place(&arguments[0]));
+                        self.join(inner, put, changed);
+                    }
+                    // what a table has at a name, or nothing
+                    23 if !given.contains(&0) => {
+                        let table = self.place(&arguments[0]);
+                        let inner = self.inner(table);
+                        self.join(value, inner, changed);
+                        kinds = self.items(table) | NONE;
+                    }
+                    // largest and sum of a list of whole numbers, if of anything
+                    15 | 17 if given == [LIST] => {
+                        let list = self.place(&arguments[0]);
+                        if self.items(list) & !INT == 0 {
+                            kinds = INT;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        kinds
+    }
+
     fn expression(&mut self, program: &Program, expression: &Expression, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
+        let mut kinds = self.plain(program, expression, variables, changed)?;
+        if self.split {
+            kinds = self.follow(expression, kinds, changed);
+            // kinds only grow, so the last round leaves what the translator reads
+            *self.found.entry((self.owner, ptr::from_ref(expression))).or_insert(0) |= kinds;
+        }
+        Ok(kinds)
+    }
+
+    /// The kinds an expression gives, going through its parts.
+    fn plain(&mut self, program: &Program, expression: &Expression, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
         let mut of = |types: &mut Types, expression: &Expression, variables: &mut [Kinds]| types.expression(program, expression, variables, changed);
         Ok(match expression {
             Expression::None => NONE,
@@ -247,7 +487,7 @@ impl Types {
             Expression::Operate(which, _, a, b) => {
                 let a = of(self, a, variables)?;
                 let b = of(self, b, variables)?;
-                operation(*which, a, b)
+                if self.split { operation_of_numbers(*which, a, b) } else { operation(*which, a, b) }
             }
             Expression::If(condition, then, otherwise) => {
                 of(self, condition, variables)?;
@@ -273,39 +513,73 @@ impl Types {
                 }
                 NONE
             }
-            Expression::Each(_, number, items, step) => {
-                let items = of(self, items, variables)?;
-                Self::set(variables, *number, item(items), changed)?;
+            Expression::Each(_, number, source, step) => {
+                let items = of(self, source, variables)?;
+                let gone_through = if self.split && items != RANGE {
+                    // a list gives what it holds; a table its names and a text its letters
+                    let mut found = if items & (TEXT | TABLE) != 0 { TEXT } else { 0 };
+                    if items & LIST != 0 {
+                        let list = self.place(source);
+                        found |= self.items(list);
+                        let (inner, variable) = (self.inner(list), self.variable_holding(*number));
+                        self.join(inner, variable, changed);
+                    }
+                    found
+                } else {
+                    item(items)
+                };
+                Self::set(variables, *number, gone_through, changed)?;
                 self.expression(program, step, variables, changed)?;
                 NONE
             }
             Expression::Call(function, _, arguments) => {
                 let parameters = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;
-                let key = (*function, parameters);
-                let number = match self.index.get(&key) {
-                    Some(number) => *number,
-                    None => {
-                        let body = program.functions.get(key.0).ok_or("no such function")?;
-                        if key.1.len() != body.parameters || self.instances.len() == MOST {
-                            return Err("the calls do not fit their functions, or take too many kinds of values".into());
-                        }
-                        let mut kinds = key.1.clone();
-                        kinds.resize(body.variables, 0);
-                        self.instances.push(Instance { function: key.0, parameters: key.1.clone(), variables: kinds, result: 0 });
-                        self.index.insert(key, self.instances.len() - 1);
-                        *changed = true;
-                        self.instances.len() - 1
-                    }
+                let wanted = match self.split {
+                    // no value reaches an argument yet
+                    true if parameters.contains(&0) => Vec::new(),
+                    true => combinations(&parameters),
+                    false => vec![parameters],
                 };
-                // a variable given to a def that sets that argument gets what it leaves
-                let body = &program.functions[*function];
-                for (position, argument) in arguments.iter().enumerate() {
-                    if let (true, Some(variable)) = (body.writes[position], argument.variable()) {
-                        let kinds = self.instances[number].variables[position];
-                        Self::set(variables, variable, kinds, changed)?;
+                let mut result = 0;
+                for parameters in wanted {
+                    let key = (*function, parameters);
+                    let number = match self.index.get(&key) {
+                        Some(number) => *number,
+                        None => {
+                            let body = program.functions.get(key.0).ok_or("no such function")?;
+                            if key.1.len() != body.parameters || self.instances.len() == MOST {
+                                return Err("the calls do not fit their functions, or take too many kinds of values".into());
+                            }
+                            let mut kinds = key.1.clone();
+                            kinds.resize(body.variables, 0);
+                            let holdings = (0..body.variables).map(|_| self.holding()).collect();
+                            let given = self.holding();
+                            self.defs.push((holdings, given));
+                            self.instances.push(Instance { function: key.0, parameters: key.1.clone(), variables: kinds, result: 0 });
+                            self.index.insert(key, self.instances.len() - 1);
+                            *changed = true;
+                            self.instances.len() - 1
+                        }
+                    };
+                    result |= self.instances[number].result;
+                    if self.split {
+                        for (position, argument) in arguments.iter().enumerate() {
+                            let (parameter, argument) = (self.defs[number].0[position], self.place(argument));
+                            self.join(parameter, argument, changed);
+                        }
+                        let (value, given) = (self.place(expression), self.defs[number].1);
+                        self.join(value, given, changed);
+                    }
+                    // a variable given to a def that sets that argument gets what it leaves
+                    let body = &program.functions[*function];
+                    for (position, argument) in arguments.iter().enumerate() {
+                        if let (true, Some(variable)) = (body.writes[position], argument.variable()) {
+                            let kinds = self.instances[number].variables[position];
+                            Self::set(variables, variable, kinds, changed)?;
+                        }
                     }
                 }
-                self.instances[number].result
+                result
             }
         })
     }
