@@ -20,6 +20,7 @@ pub enum Expression {
     Variable(usize),
     Maybe(usize, u64),  // a variable no line may have set, the error when none has
     Listed(usize, u64), // a variable that is an empty list when no line has set it, site
+    Fail(u64),          // the program stops with the message the site has
     Ask(usize, u64, u64),                 // variable, site, the name asked for
     AskMany(usize, usize, u64, i64, u64), // variable, `them`, site, how many, the name
     Operate(u64, u64, Box<Expression>, Box<Expression>), // operation, site
@@ -53,7 +54,7 @@ impl Expression {
     pub fn parts(&self) -> Vec<&Expression> {
         match self {
             Expression::None | Expression::Bool(_) | Expression::Int(_) | Expression::Float(_) | Expression::Text(_) | Expression::Variable(_) => Vec::new(),
-            Expression::Maybe(..) | Expression::Listed(..) => Vec::new(),
+            Expression::Maybe(..) | Expression::Listed(..) | Expression::Fail(_) => Vec::new(),
             Expression::Ask(..) | Expression::AskMany(..) | Expression::IsNot => Vec::new(),
             Expression::Say(a) | Expression::Question(a) | Expression::Set(_, a) | Expression::Append(_, _, _, a) => vec![a],
             Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => vec![a, b],
@@ -115,6 +116,7 @@ impl<'a> Words<'a> {
             "var" => Expression::Variable(self.number()?),
             "maybe" => Expression::Maybe(self.number()?, self.number()?),
             "listed" => Expression::Listed(self.number()?, self.number()?),
+            "fail" => Expression::Fail(self.number()?),
             "ask" => Expression::Ask(self.number()?, self.number()?, self.number()?),
             "askmany" => Expression::AskMany(self.number()?, self.number()?, self.number()?, self.number()?, self.number()?),
             "word" => {

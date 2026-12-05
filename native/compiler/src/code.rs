@@ -104,6 +104,7 @@ struct Runtime {
     result: FuncId,
     unanswered: FuncId,
     fail: FuncId,
+    stop: FuncId,
 }
 
 fn signature(module: &ObjectModule, takes: usize, gives: usize) -> Signature {
@@ -143,6 +144,7 @@ pub fn compile(program: &Program) -> Result<Vec<u8>, String> {
         result: import("rt_result", 1, 0)?,
         unanswered: import("rt_unanswered", 0, 0)?,
         fail: import("rt_fail", 1, 0)?,
+        stop: import("rt_stop", 2, 0)?,
     };
 
     let types = Types::infer(program)?;
@@ -793,6 +795,17 @@ impl Writer<'_, '_> {
                 self.set_answer(answer)?;
                 self.triple(NONE, 0)
             }
+            Expression::Fail(site) => {
+                let parameters = self.parameters_address();
+                let site = self.constant(*site as i64);
+                self.call(self.runtime.stop, &[site, parameters]);
+                self.give_up();
+                // what is written after it is never reached
+                let after = self.builder.create_block();
+                self.builder.switch_to_block(after);
+                self.rarely();
+                self.failed()
+            }
             Expression::IsNot => {
                 self.is_not()?;
                 self.triple(NONE, 0)
@@ -1038,6 +1051,7 @@ impl Writer<'_, '_> {
         Ok(match expression {
             Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..)
             | Expression::Ask(..) | Expression::AskMany(..) | Expression::Question(_) | Expression::IsNot => kind::NONE,
+            Expression::Fail(_) => 0,
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
                 kind::word(*code, &kinds)

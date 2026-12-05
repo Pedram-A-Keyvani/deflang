@@ -238,6 +238,7 @@ impl Types {
                 NONE
             }
             Expression::IsNot => NONE,
+            Expression::Fail(_) => 0, // it gives nothing: nothing runs after it
             Expression::Set(number, value) => {
                 let kinds = of(self, value, variables)?;
                 Self::set(variables, *number, kinds, changed)?;

@@ -12,6 +12,11 @@ one it sets, so the lines after it, and the words beside it, may read that name.
 
 A body that cannot be lowered says why; it never fails the build.
 
+For a compiler that can fail where the interpreter does, when a line is reached, the
+reader can be `partial`: a name nothing sets stays a name, a reading with no value for
+every argument is kept, a line that cannot be parsed is {"error": MESSAGE}, and each
+line of a body says in "names" which names it was read with.
+
 Trees (JSON): {"literal": VALUE}, {"name": NAME},
 {"call": ID, "text": TEXT, "arguments": [ARGUMENT, ...]}, where an argument is a
 tree, {"words": TEXT, "tree": TREE or null}, or {"kept": TEXT, "file": FILE or null}.
@@ -42,8 +47,9 @@ class LineReader:
     what `ids.get(id(definition))` gives. `names_set(definition, words)` gives the names
     a call sets besides a word that is a name itself, which only its compiler knows."""
 
-    def __init__(self, execute, file, ids, value, names_set=None):
+    def __init__(self, execute, file, ids, value, names_set=None, partial=False):
         self._body = _Body.__new__(_Body)
+        self._body.partial = partial
         self._body.execute, self._body.file, self._body.ids, self._body.value = execute, file, ids, value
         self._body.names, self._body.reading, self._body.names_set = set(), set(), names_set
 
@@ -51,11 +57,16 @@ class LineReader:
         """The tree of `line`. Raises Unsupported, saying why."""
         return self._body.read(line)
 
+    @property
+    def names(self) -> set:
+        """The names the next line is read with."""
+        return set(self._body.names)
 
-def lower_bodies(execute, definitions, ids: dict, value, names_set=None) -> dict:
+
+def lower_bodies(execute, definitions, ids: dict, value, names_set=None, partial=False) -> dict:
     """{id: record} for the def-language definitions among `definitions` ({id: Definition}).
     `ids` maps id(Definition) to its id; `value` makes a literal JSON-compatible;
-    `names_set` is as for LineReader."""
+    `names_set` is as for LineReader; `partial` as above."""
     entry = execute.kernel["language"].get("def")
     if entry is None or entry.does is None:
         return {}
@@ -66,7 +77,7 @@ def lower_bodies(execute, definitions, ids: dict, value, names_set=None) -> dict
         if definition.language != "def" or not definition.body:
             continue
         try:
-            record = {"lines": _Body(execute, definition, ids, value, names_set).lines()}
+            record = {"lines": _Body(execute, definition, ids, value, names_set, partial).lines()}
         except Unsupported as reason:
             record = {"unsupported": reason.args[0]}
         record["language"] = meaning
@@ -90,7 +101,8 @@ def _reading(execute, file, names, acting):
 
 
 class _Body:
-    def __init__(self, execute, definition, ids, value, names_set=None):
+    def __init__(self, execute, definition, ids, value, names_set=None, partial=False):
+        self.partial = partial
         if definition.hooks:
             raise Unsupported("it has hooks")
         if not definition.reads_values:
@@ -122,11 +134,14 @@ class _Body:
             level = width // indent
             if width % indent or level >= len(levels):
                 raise Unsupported(f"line {number + 1} is not indented under the line above it: {text.strip()}")
+            names = sorted(self.names)
             try:
                 tree = self.read(text.strip())
             except Unsupported as reason:
                 raise Unsupported(f"line {number + 1} {reason.args[0]}: {text.strip()}") from None
             record = {"text": text.strip(), "tree": tree}
+            if self.partial:
+                record["names"] = names
             del levels[level + 1:]
             if level and not levels[level]:
                 levels[level - 1][-1]["lines"] = levels[level]
@@ -154,6 +169,8 @@ class _Body:
             try:
                 node = execute._parser.parse(rest)
             except DefException as error:
+                if self.partial:
+                    return {"error": " ".join(map(str, error.args))}
                 raise Unsupported(f"cannot be read ({error})") from None
         return self.tree(node)
 
@@ -166,10 +183,10 @@ class _Body:
             except DefException as error:
                 raise Unsupported(f"has a value the IR cannot hold ({error})") from None
         if isinstance(node, Name):
-            if node.name not in self.names and not _is_literal(node.name):
+            if node.name not in self.names and not _is_literal(node.name) and not self.partial:
                 raise Unsupported(f"reads {node.name!r}, which is no argument or name the body sets")
             return {"name": node.name}
-        if node.lost:
+        if node.lost and not self.partial:
             raise Unsupported("has no reading in which every argument is a value")
         index = self.ids.get(id(node.definition))
         if index is None:
@@ -198,7 +215,10 @@ class _Body:
         before = set(self.names)
         self.reading.add(words)
         try:
-            return self.read(words)
+            tree = self.read(words)
+            if "error" in tree:
+                self.names = before
+            return tree
         except Unsupported:
             self.names = before
             return None

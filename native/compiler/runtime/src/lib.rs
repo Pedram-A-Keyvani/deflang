@@ -190,6 +190,15 @@ pub unsafe extern "C" fn rt_too_deep(site: u64, parameters: *const Value) {
     set_failure(format!("'{}' never finishes (it keeps matching itself)", site_text(site, parameters)));
 }
 
+/// The program stops at a line the interpreter cannot read, with the message of `site`.
+///
+/// # Safety
+/// `parameters` fits `site`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_stop(site: u64, parameters: *const Value) {
+    set_failure(site_text(site, parameters));
+}
+
 /// `is not ?` found no answer to turn around.
 #[no_mangle]
 pub extern "C" fn rt_unanswered() {

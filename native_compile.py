@@ -5,6 +5,9 @@ its lines and of the `def` bodies they call (bodies.py), checks that all of it i
 something the native compiler does, and hands that to `deflang-native`
 (native/compiler), which writes machine code and links it with the native runtime.
 
+A line the interpreter would stop on, such as one that reads a name nothing sets,
+compiles to stopping there with the same message, and the build warns of it.
+
 Anything else fails the build and says where. What can be compiled today: calls
 between `def`s, lines indented under questions, the library words in WORDS, whole numbers of 64 bits, floats,
 booleans, nothing, texts, lists and tables.
@@ -167,12 +170,21 @@ def translate(program: Path) -> str:
     execute.program_dir = program.parent
     execute.compiling = True
     seen = _Seen(execute)
-    reader = LineReader(execute, None, seen, _value, _names_set)
+    reader = LineReader(execute, None, seen, _value, _names_set, partial=True)
     own, applied = [], 0  # own: the program's lines to run, nested as in the IR
     levels = [own]  # the list a line of each level goes into
     for number, line in enumerate(program.read_text().splitlines(), start=1):
         execute._line_number = number
-        execute.run(line)
+        try:
+            execute.run(line)
+        except DefException:
+            if not _unreadable(execute, line):
+                raise
+            # the program stops when it gets here; the lines under it are read too
+            level = execute._level(execute._expand_tabs(line))
+            del execute._answers[level:]
+            execute._answers.append(True)
+            execute.compiled_lines.append(("run", line, None, number))
         # what a build would replay: a library's lines now (they may only change how
         # the lines after them read), the program's own as the executable's lines
         for kind, text, file, at in execute.compiled_lines[applied:]:
@@ -187,7 +199,8 @@ def translate(program: Path) -> str:
                     raise DefException(f"{where}: not compiled yet: a line not indented under "
                                        f"the line above it: {line.strip()}")
                 try:
-                    read = {"where": where, "text": line.strip(), "tree": reader.read(line.strip())}
+                    names = reader.names
+                    read = {"where": where, "text": line.strip(), "names": names, "tree": reader.read(line.strip())}
                     del levels[level + 1:]
                     if level and not levels[level]:
                         levels[level - 1][-1]["lines"] = levels[level]
@@ -211,6 +224,33 @@ class _Seen:
         if key not in self.found:
             self.found[key] = next((d for d in self.execute.definitions if id(d) == key), None)
         return key if self.found[key] is not None else None
+
+
+def _unreadable(execute, line: str) -> bool:
+    """Whether `line` is a line of the program that only fails to be read: an expression
+    the interpreter would stop on when it got there."""
+    from deflang.execute import _DEFINITION, _ENTRY, _USE
+
+    text = line.strip()
+    if not text or execute._current_def is not None and line[:1].isspace() or execute._current_entry is not None:
+        return False
+    try:
+        if execute._level(execute._expand_tabs(line)) > len(execute._answers):
+            return False  # indented under no line
+        modifiers, rest = execute._modifiers(text)
+        if modifiers or _USE.fullmatch(rest) or _ENTRY.fullmatch(rest):
+            return False
+        if (found := _DEFINITION.fullmatch(rest)) and found.group(1) in execute.kernel["language"]:
+            return False
+        if any(entry.words is not None and entry.words.matches(rest) for entry in execute.kernel["statement"].values()):
+            return False
+    except DefException:
+        return False
+    try:
+        execute._parser.parse(rest)
+    except DefException:
+        return True
+    return False
 
 
 def _apply(execute, file: Path, text: str, number: int):
@@ -275,7 +315,8 @@ def _hex(text: str) -> str:
 class _Program:
     def __init__(self, execute, program: Path, called_by_lines: dict):
         self.execute, self.program = execute, program
-        ir = lower_program(execute, _names_set)
+        self.warnings = []
+        ir = lower_program(execute, _names_set, partial=True)
         records = ir["definition_records"]
         # the calls in a def's tree name definitions by their IR ids
         self.of_bodies = dict(zip(ir["program_definitions"], execute.definitions))
@@ -301,6 +342,8 @@ class _Program:
                 f"p {part}" if isinstance(part, int) else f"t {_hex(part)}" for part in segments]))
         out += ["functions", str(len(functions))] + [function.code(code) for function, code in functions]
         out.append(main.code(main_code))
+        for warning in self.warnings:
+            print(warning, file=sys.stderr)
         return "\n".join(out) + "\n"
 
     def function(self, definition, where: str) -> int:
@@ -418,9 +461,12 @@ class _Function:
         found = []
         for line in lines:
             where = line.get("where", self.name)
-            missing = self.maybe - self.set
+            # what it was read with, though the interpreter may not have it: a name no line
+            # has set for certain
+            read_with = set(line["names"]) | self.maybe
+            missing = read_with - self.set
             written = self.expression(line["tree"], where)
-            self.reads_alike(line["text"], missing, where)
+            self.reads_alike(line["text"], read_with, missing, where)
             if "lines" in line:
                 before = set(self.set)
                 under = self.block(line["lines"])
@@ -431,12 +477,12 @@ class _Function:
             found.append(written)
         return found
 
-    def reads_alike(self, text: str, missing: set, where: str):
+    def reads_alike(self, text: str, read_with: set, missing: set, where: str):
         """The interpreter reads a line by the variables there are. Refuse a line it
         would read another way when one of `missing` is not set."""
         named = {name for name in missing if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text)}
         for without in [named, *({name} for name in named)] if named else []:
-            if not reads_the_same(self.program.execute, self.file, text, self.maybe, without):
+            if not reads_the_same(self.program.execute, self.file, text, read_with, without):
                 self.fail(where, f"this line reads another way when {', '.join(map(repr, sorted(without)))} "
                                  f"is not set: {text}")
 
@@ -486,7 +532,16 @@ class _Function:
             return self.word("list", self.site(""), [self.literal(item, where) for item in value])
         self.fail(where, f"a {type(value).__name__} value: {value!r}")
 
+    def stops(self, message: str, where: str, written: bool = True) -> str:
+        """The line stops the program with `message` when it is reached; `written`, the
+        names of this function's arguments in it show their values."""
+        self.program.warnings.append(f"{where}: warning: the program stops if it gets here: {message}")
+        site = self.site(message) if written else self.program.sites.setdefault((message,), len(self.program.sites))
+        return f"fail {site}"
+
     def expression(self, node: dict, where: str) -> str:
+        if "error" in node:
+            return self.stops(node["error"], where)
         if "literal" in node:
             value = node["literal"]
             if isinstance(value, dict):
@@ -619,7 +674,7 @@ class _Function:
                 self.fail(where, f"{name!r} may be read before it is set, and is a value too")
             self.own(name, where)
             return f"maybe {self.slots[name]} {self.program.text(f'unknown name {name!r}')}"
-        try:
+        if _is_literal(name):
             return self.literal(ast.literal_eval(name), where)
-        except (ValueError, SyntaxError):
-            self.fail(where, f"{name!r} is read, and no line before sets it")
+        self.own(name, where)
+        return self.stops(f"unknown name {name!r}", where, written=False)

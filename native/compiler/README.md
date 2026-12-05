@@ -56,6 +56,10 @@ the same:
 `give` fails the build when the name is more than one word, and with a check on
 each item, as in `give 3 numbers positive`.
 
+A line the interpreter would stop on when it got there, one that cannot be parsed or
+reads a name nothing sets, compiles to stopping there with the same message. The
+build warns of each.
+
 A variable that only a loop or a line under a line sets may not exist when it is
 read. The executable then stops as the interpreter does (`unknown name`), and
 `add` makes the list. The build fails where it could not do the same:
@@ -98,6 +102,7 @@ Words separated by spaces and newlines; `HEX` is `x` and the UTF-8 bytes in hex.
                  | word NUMBER SITE COUNT, then COUNT expressions
                  | maybe V T (a variable no line may have set; T: the error then)
                  | listed V SITE (a variable, an empty list when no line has set it)
+                 | fail SITE (stop with the site's message)
                  | append V 0/1/2 (make the list: no, first, when unset) SITE item
                  | ask V SITE T (the name asked for)
                  | askmany V THEM SITE COUNT T
