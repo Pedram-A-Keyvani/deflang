@@ -1,5 +1,5 @@
-/* The C runtime of a translated def-lang program (trial). The library words in
- * words.c see handles only; the translated code counts references and frees.
+/* The C runtime of a translated def-lang program (trial). A library's C words see
+ * handles only; the translated code counts references and frees.
  * DL_CHECKS=0 leaves out the position and overflow checks. */
 #ifndef DL_H
 #define DL_H
@@ -40,6 +40,11 @@ _Noreturn void dl_too_deep(dl_where where);
 _Noreturn void dl_overflow(dl_where where);
 _Noreturn void dl_out_of_range(void);
 void *dl_allocate(void *old, size_t size);
+
+/* a library word stopping the program, at the line that used it */
+_Noreturn void dl_failed(dl_where where, const char *kind, const char *format, ...) __attribute__((format(printf, 3, 4)));
+#define dl_fail(kind, ...) dl_failed(where, kind, __VA_ARGS__)
+const char *dl_type_name(dl_value v); /* as errors name it */
 
 static inline void dl_check(size_t position, size_t length) {
 #if DL_CHECKS
@@ -86,7 +91,12 @@ static inline void dl_drop(dl_value v) {
 }
 /* what a word that keeps a value keeps: a list or table of its own; takes `v` over */
 dl_value dl_copied(dl_value v);
-static inline dl_value dl_kept(dl_value v) { return v.tag == DL_LIST || v.tag == DL_TABLE ? dl_copied(v) : v; }
+static inline dl_value dl_kept(dl_value v) {
+    /* one that nothing else holds, and that holds no other, is its own copy already */
+    if (v.tag == DL_LIST) return v.as.list->count == 1 && v.as.list->shape != DL_VALUES ? v : dl_copied(v);
+    if (v.tag == DL_TABLE) return v.as.table->count == 1 && !v.as.table->length ? v : dl_copied(v);
+    return v;
+}
 /* a value read from a list or table must be of a kind the translator found for it */
 static inline dl_value dl_expect(dl_value v, unsigned kinds) {
 #if DL_CHECKS
@@ -145,6 +155,8 @@ static inline dl_text dl_list_text_at(dl_list l, long n) { dl_check_shape(l, DL_
 dl_table dl_table_new(void);
 const dl_value *dl_table_find(dl_table t, dl_text name);
 void dl_table_set(dl_table t, dl_text name, dl_value value); /* takes the value's reference over */
+static inline long dl_table_length(dl_table t) { return t->length; }
+static inline dl_text dl_table_name(dl_table t, long n) { dl_check(n, t->length); return t->keys[n]; } /* borrowed */
 
 /* ---- what the translated program calls */
 dl_value dl_operate(int operation, dl_value a, dl_value b, dl_where where);

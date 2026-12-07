@@ -2,22 +2,14 @@
 //! code writer (code.rs), writing C for gcc instead. It covers only part of what
 //! code.rs does; the rest fails the build and says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::input::{Expression, Function, Line, Make, Program};
+use crate::library::{Type, Version};
 use crate::types::{self as kind, combinations, Instance, Kinds, Types, PROGRAM};
 
-// words, numbered as the Rust runtime numbers them
-const COUNT: u64 = 12;
-const LARGEST: u64 = 15;
-const SUM: u64 = 17;
-const NEW_TABLE: u64 = 21;
-const PUT: u64 = 22;
-const AT: u64 = 23;
-const HAS: u64 = 24;
-const NAMES: u64 = 25;
-const WORDS: u64 = 27;
+// the words that are still the compiler's, numbered as the Rust runtime numbers them
 const LITERAL: u64 = 36;
 const ASK: u64 = 37;
 
@@ -127,6 +119,7 @@ struct Writer<'a> {
     loops: Vec<usize>,      // the names of the loops over lists around the code being written
     instance: usize,        // the def being written
     places: BTreeMap<(usize, u64), String>, // the functions that say where an error happened
+    used: BTreeSet<(usize, usize)>,         // the versions of library words that are called
 }
 
 impl Writer<'_> {
@@ -216,10 +209,8 @@ impl Writer<'_> {
                 held
             }
             Expression::Set(number, value) => {
-                // a list or table `is` keeps is a copy, unless nothing else can hold it
-                let fresh = matches!(&**value, Expression::Word(code, ..) if [WORDS, LITERAL, NEW_TABLE, NAMES].contains(code));
                 let value = self.expression(value)?;
-                let value = if fresh { value } else { self.kept(value) };
+                let value = self.kept(value);
                 self.assign(*number, value)?;
                 nothing()
             }
@@ -286,7 +277,8 @@ impl Writer<'_> {
                 }
                 nothing()
             }
-            Expression::Word(code, site, arguments) => self.word(*code, *site, arguments, self.kinds_of(expression))?,
+            Expression::Word(code, _, arguments) => self.word(*code, arguments)?,
+            Expression::Library(number, site, arguments) => self.library(*number, *site, arguments, self.kinds_of(expression))?,
             Expression::Each(site, number, source, step) => {
                 let items = self.expression(source)?;
                 if items.1 == kind::RANGE {
@@ -370,62 +362,79 @@ impl Writer<'_> {
         self.temporary(kind::INT, format!("dl_end({}, {place})", boxed(&end.0, end.1))).0
     }
 
-    fn word(&mut self, code: u64, site: u64, arguments: &[Expression], result: Kinds) -> Result<Held, String> {
+    fn word(&mut self, code: u64, arguments: &[Expression]) -> Result<Held, String> {
+        match code {
+            LITERAL if arguments.is_empty() => Ok(self.temporary(kind::LIST, "dl_list_new()".into())),
+            ASK => later("this way of asking"),
+            _ => later(&format!("word number {code}, which has no C body")),
+        }
+    }
+
+    /// A word a library writes in C: the version that takes the values it is given,
+    /// chosen here where their kinds say which, and while running where they don't.
+    fn library(&mut self, number: usize, site: u64, arguments: &[Expression], result: Kinds) -> Result<Held, String> {
+        let program = self.program;
+        let word = &program.words[number];
         let values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
         let kinds: Vec<Kinds> = values.iter().map(|value| value.1).collect();
-        let table = |n: usize| kinds.get(n) == Some(&kind::TABLE);
-        // given a table, and a text for the name, these have nothing left to check
-        let text = |n: usize| kinds.get(n) == Some(&kind::TEXT);
-        let sure = (code == PUT && table(1)) || ((code == AT || code == HAS) && table(0));
-        let place = if sure { String::new() } else { self.place(site) };
-        let any = |n: usize| boxed(&values[n].0, values[n].1);
-        let held = match code {
-            COUNT => match kinds[0] {
-                kind::TEXT => self.temporary(kind::INT, format!("word_count_of_text({})", values[0].0)),
-                kind::LIST => self.temporary(kind::INT, format!("word_count_of_list({})", values[0].0)),
-                _ => self.temporary(kind::INT, format!("word_count_of({}, {place})", any(0))),
-            },
-            SUM | LARGEST => {
-                let name = if code == SUM { "word_sum_of" } else { "word_largest_of" };
-                let call = match kinds[0] {
-                    kind::LIST => format!("{name}_list({}, {place})", values[0].0),
-                    _ => format!("{name}({}, {place})", any(0)),
-                };
-                self.temporary(result, convert(&call, kind::ANY, result))
+        let items: Vec<Kinds> = arguments.iter().map(|argument| self.held(argument)).collect();
+        if kinds.contains(&0) {
+            self.line("dl_said(\"the translator was wrong about what a list or table holds\");".into());
+            values.iter().for_each(|value| self.release(value));
+            return Ok(Held("0".into(), 0));
+        }
+        self.temporaries += 1;
+        let given = format!("t{}", self.temporaries);
+        self.line(format!("{} {given} = {{0}};", c_type(result)));
+        let chosen = word.chosen(&kinds, &items);
+        for (position, (version_number, certain)) in chosen.iter().enumerate() {
+            let version = &word.versions[*version_number];
+            self.used.insert((number, *version_number));
+            let tests: Vec<String> = values
+                .iter()
+                .enumerate()
+                .filter(|(n, value)| value.1 & !version.takes(*n, items[*n]) != 0)
+                .map(|(n, value)| format!("({}u >> {}.tag & 1)", version.takes(n, items[n]), value.0))
+                .collect();
+            let before = if position == 0 { "" } else { "else " };
+            match certain {
+                true => self.line(format!("{before}{{")),
+                false => self.line(format!("{before}if ({}) {{", tests.join(" && "))),
             }
-            WORDS => match kinds[0] {
-                kind::TEXT => self.temporary(kind::LIST, format!("word_words_of_text({})", values[0].0)),
-                _ => self.temporary(kind::LIST, format!("word_words_of({})", any(0))),
-            },
-            NAMES => self.temporary(kind::LIST, format!("word_names_of({}, {place})", any(0))),
-            NEW_TABLE => self.temporary(kind::TABLE, "word_a_new_table()".into()),
-            LITERAL if values.is_empty() => self.temporary(kind::LIST, "dl_list_new()".into()),
-            PUT => {
-                match table(1) {
-                    true if text(2) => self.line(format!("word_put_named({}, {}, {});", any(0), values[1].0, values[2].0)),
-                    true => self.line(format!("word_put_table({}, {}, {});", any(0), values[1].0, any(2))),
-                    false => self.line(format!("word_put({}, {}, {}, {place});", any(0), any(1), any(2))),
+            let mut passed: Vec<String> = values
+                .iter()
+                .zip(&version.taken)
+                .map(|(value, taken)| match taken {
+                    Type::Value | Type::Same => boxed(&value.0, value.1),
+                    taken => convert(&value.0, value.1, taken.kinds()),
+                })
+                .collect();
+            if version.needs_place() {
+                passed.push(self.place(site));
+            }
+            let call = format!("word{number}_{version_number}({})", passed.join(", "));
+            match version.gives {
+                Type::Fails => self.line(format!("{call};")),
+                Type::Nothing => {
+                    self.line(format!("{call};"));
+                    self.line(format!("{given} = {};", convert("0", kind::NONE, result)));
                 }
-                nothing()
+                // what came out of a list or table is of a kind the analysis found
+                gives if version.or_nothing || matches!(gives, Type::Value | Type::Same) => {
+                    let expected = if result == 0 { kind::ANY } else { result };
+                    self.line(format!("{given} = {};", convert(&format!("dl_expect({call}, {expected})"), kind::ANY, result)));
+                }
+                gives => self.line(format!("{given} = {};", convert(&call, gives.kinds(), result))),
             }
-            AT => {
-                let call = match table(0) {
-                    true if text(1) => format!("word_at_named({}, {})", values[0].0, values[1].0),
-                    true => format!("word_at_table({}, {})", values[0].0, any(1)),
-                    false => format!("word_at({}, {}, {place})", any(0), any(1)),
-                };
-                self.expected(call, result)
-            }
-            HAS => match table(0) {
-                true if text(1) => self.temporary(kind::BOOL, format!("word_has_named({}, {})", values[0].0, values[1].0)),
-                true => self.temporary(kind::BOOL, format!("word_has_table({}, {})", values[0].0, any(1))),
-                false => self.temporary(kind::BOOL, format!("word_has({}, {}, {place})", any(0), any(1))),
-            },
-            ASK => return later("this way of asking"),
-            _ => return later(&format!("word number {code}")),
-        };
+            self.line("}".into());
+        }
+        if !chosen.last().is_some_and(|(_, certain)| *certain) {
+            let place = self.place(site);
+            let before = if chosen.is_empty() { "" } else { "else " };
+            self.line(format!("{before}dl_raised({place}, \"TypeError\", \"the word takes no such values\");"));
+        }
         values.iter().for_each(|value| self.release(value));
-        Ok(held)
+        Ok(Held(given, result))
     }
 
     /// `for each` over a range: both ends included, counting either way.
@@ -440,13 +449,6 @@ impl Writer<'_> {
         self.line(format!("if ({n} == {last}) break;"));
         self.line("}".into());
         Ok(())
-    }
-
-    /// A value read out of a list or table, where the analysis says it is of `kinds`:
-    /// the C checks that it is, so a mistake there cannot go unnoticed.
-    fn expected(&mut self, value: String, kinds: Kinds) -> Held {
-        let checked = format!("dl_expect({value}, {kinds})");
-        self.temporary(kinds, convert(&checked, kind::ANY, kinds))
     }
 
     /// `for each` over a list, a table or a text. `held` is what a list can hold.
@@ -691,7 +693,7 @@ fn tables(program: &Program) -> Result<String, String> {
 }
 
 const HEAD: &str = r#"#include <stdio.h>
-#include "words.h"
+#include "dl.h"
 
 "#;
 
@@ -709,7 +711,7 @@ const END: &str = r#"static inline long dl_end(dl_value v, dl_where where) {
 
 pub fn translate(program: &Program) -> Result<String, String> {
     let types = Types::inferred(program, true)?;
-    let mut writer = Writer { program, types: &types, out: String::new(), temporaries: 0, variables: Vec::new(), parameters: Vec::new(), loops: Vec::new(), instance: PROGRAM, places: BTreeMap::new() };
+    let mut writer = Writer { program, types: &types, out: String::new(), temporaries: 0, variables: Vec::new(), parameters: Vec::new(), loops: Vec::new(), instance: PROGRAM, places: BTreeMap::new(), used: BTreeSet::new() };
     writer.out.push_str(HEAD);
     writer.out.push_str(&tables(program)?);
     writer.out.push('\n');
@@ -724,8 +726,6 @@ pub fn translate(program: &Program) -> Result<String, String> {
         writer.function(number, instance, &program.functions[instance.function])?;
     }
     writer.instance = PROGRAM;
-    let places: String = writer.places.values().cloned().collect();
-    writer.out.insert_str(before, &places);
     writer.variables = types.main.clone();
     writer.parameters = Vec::new();
     writer.out.push_str("static void program(void) {\n    long depth = 0;\n    start_texts();\n");
@@ -740,8 +740,29 @@ pub fn translate(program: &Program) -> Result<String, String> {
     }
     writer.line(format!("for (size_t n = 0; n < {}; n++) {{ literal[n].owner->count = 1; dl_live++; dl_text_drop(literal[n]); }}", literals(program)));
     writer.out.push_str("}\n\n");
+    let mut ahead: String = writer.used.iter().map(|(word, version)| c_word(*word, *version, &program.words[*word].versions[*version], &program.words[*word].name)).collect();
+    ahead.extend(writer.places.values().cloned());
+    writer.out.insert_str(before, &ahead);
     writeln!(writer.out, "int main(void) {{ return dl_run(program, {}); }}", types.recursive(program)).unwrap();
     Ok(writer.out)
+}
+
+/// One version of a library word as a C function. It borrows what it is given, and
+/// what it gives is the caller's.
+fn c_word(word: usize, number: usize, version: &Version, name: &str) -> String {
+    let c = |taken: &Type| if matches!(taken, Type::Value | Type::Same) { "dl_value" } else { c_type(taken.kinds()) };
+    let gives = match version.gives {
+        Type::Fails => "_Noreturn void",
+        Type::Nothing => "void",
+        _ if version.or_nothing => "dl_value",
+        ref gives => c(gives),
+    };
+    let mut taken: Vec<String> = version.taken.iter().enumerate().map(|(n, taken)| format!("{} A{n}", c(taken))).collect();
+    if version.needs_place() {
+        taken.push("dl_where where".into());
+    }
+    let taken = if taken.is_empty() { "void".into() } else { taken.join(", ") };
+    format!("/* {} */\nstatic {gives} word{word}_{number}({taken}) {{\n{}\n}}\n", name.replace("*/", "* /"), version.code)
 }
 
 fn literals(program: &Program) -> usize {

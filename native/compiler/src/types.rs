@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ptr;
 
 use crate::input::{Expression, Line, Make, Program};
+use crate::library::{Type, Word};
 
 /// A set of kinds: bit n is the value tag n.
 pub type Kinds = u8;
@@ -170,6 +171,7 @@ pub struct Types {
     split: bool, // the analysis the C translator uses, which also follows containers
     holdings: Vec<Holding>,
     main_holdings: Vec<usize>,
+    unknown: Option<usize>, // the holding of what could hold anything
     defs: Vec<(Vec<usize>, usize)>, // for each instance, the holdings of its variables and of its result
     places: HashMap<At, usize>,
     found: HashMap<At, Kinds>,
@@ -232,6 +234,7 @@ impl Types {
             split,
             holdings: Vec::new(),
             main_holdings: Vec::new(),
+            unknown: None,
             defs: Vec::new(),
             places: HashMap::new(),
             found: HashMap::new(),
@@ -382,9 +385,100 @@ impl Types {
         holding.map_or(0, |holding| self.items(holding))
     }
 
+    fn given(&self, arguments: &[Expression]) -> Vec<Kinds> {
+        arguments.iter().map(|argument| self.found.get(&(self.owner, ptr::from_ref(argument))).copied().unwrap_or(0)).collect()
+    }
+
+    /// A holding of anything, for what comes out of a word that does not say.
+    fn anything(&mut self) -> usize {
+        if let Some(holding) = self.unknown {
+            return holding;
+        }
+        let holding = self.holding();
+        self.holdings[holding].items = ANY;
+        self.holdings[holding].inner = Some(holding);
+        self.unknown = Some(holding);
+        holding
+    }
+
+    /// What a library's C word gives, and what it does with lists and tables, as its
+    /// versions say it. A word changes them only where it names `T`.
+    fn library(&mut self, word: &Word, expression: &Expression, arguments: &[Expression], changed: &mut bool) -> Kinds {
+        let given = self.given(arguments);
+        if given.contains(&0) {
+            return 0; // it is never reached
+        }
+        let places: Vec<usize> = arguments.iter().map(|argument| self.place(argument)).collect();
+        let items: Vec<Kinds> = places.iter().map(|place| self.items(*place)).collect();
+        let value = self.place(expression);
+        let mut result = 0;
+        for (number, _) in word.chosen(&given, &items) {
+            let version = &word.versions[number];
+            if version.gives == Type::Fails {
+                continue;
+            }
+            let of = |types: &[Type]| (0..arguments.len()).filter(|n| types.contains(&version.taken[*n])).collect::<Vec<_>>();
+            let (bare, containers) = (of(&[Type::Same]), of(&[Type::ListOfSame, Type::TableOfSame]));
+            let mut same = bare.iter().fold(0, |all, n| all | given[*n]);
+            same |= containers.iter().fold(0, |all, n| all | self.items(places[*n]));
+            // a `T` given beside a list or table of `T` may be put into it
+            for container in &containers {
+                for n in &bare {
+                    self.holds(places[*container], given[*n], changed);
+                    let inner = self.inner(places[*container]);
+                    self.join(inner, places[*n], changed);
+                }
+                self.holds(places[containers[0]], self.items(places[*container]), changed);
+                self.holds(places[*container], self.items(places[containers[0]]), changed);
+                let (first, other) = (self.inner(places[containers[0]]), self.inner(places[*container]));
+                self.join(first, other, changed);
+            }
+            let sources: Vec<usize> = containers.iter().map(|n| self.inner(places[*n])).chain(bare.iter().map(|n| places[*n])).collect();
+            result |= match version.gives {
+                Type::Same => {
+                    for source in sources {
+                        self.join(value, source, changed);
+                    }
+                    same
+                }
+                Type::ListOfSame | Type::TableOfSame => {
+                    self.holds(value, same, changed);
+                    for source in sources {
+                        let inner = self.inner(value);
+                        self.join(inner, source, changed);
+                    }
+                    version.gives.kinds()
+                }
+                Type::ListOfText => {
+                    self.holds(value, TEXT, changed);
+                    LIST
+                }
+                Type::ListOfInt => {
+                    self.holds(value, INT, changed);
+                    LIST
+                }
+                // it does not say what it holds, and may be an argument
+                Type::Value | Type::List | Type::Table => {
+                    let anything = self.anything();
+                    self.join(value, anything, changed);
+                    for n in of(&[Type::Value, Type::List, Type::Table]) {
+                        self.join(value, places[n], changed);
+                    }
+                    version.gives.kinds()
+                }
+                Type::Nothing => NONE,
+                kind => kind.kinds(),
+            };
+            if version.or_nothing {
+                result |= NONE;
+            }
+        }
+        result
+    }
+
     /// Follows what an expression does with lists and tables, and narrows the kinds
     /// it gives by what they hold. Only what the translator translates is followed.
-    fn follow(&mut self, expression: &Expression, mut kinds: Kinds, changed: &mut bool) -> Kinds {
+    fn follow(&mut self, program: &Program, expression: &Expression, mut kinds: Kinds, changed: &mut bool) -> Kinds {
         match expression {
             Expression::If(_, then, otherwise) => {
                 let value = self.place(expression);
@@ -405,13 +499,12 @@ impl Types {
                 let (inner, value) = (self.inner(list), self.place(value));
                 self.join(inner, value, changed);
             }
-            Expression::Word(code, _, arguments) if kinds != 0 || *code == 23 => {
-                let given: Vec<Kinds> = arguments.iter().map(|argument| self.found.get(&(self.owner, ptr::from_ref(argument))).copied().unwrap_or(0)).collect();
+            Expression::Word(code, _, arguments) if kinds != 0 => {
+                let given = self.given(arguments);
                 let value = self.place(expression);
                 match code {
-                    // numbers from; names of, words of, split by: texts
+                    // numbers from
                     10 => self.holds(value, INT, changed),
-                    25 | 27 | 31 => self.holds(value, TEXT, changed),
                     // a list written in the program
                     36 => {
                         for (argument, item) in arguments.iter().zip(&given) {
@@ -420,29 +513,11 @@ impl Types {
                             self.join(inner, argument, changed);
                         }
                     }
-                    // put a value in a table
-                    22 => {
-                        let table = self.place(&arguments[1]);
-                        self.holds(table, given[0], changed);
-                        let (inner, put) = (self.inner(table), self.place(&arguments[0]));
-                        self.join(inner, put, changed);
-                    }
-                    // what a table has at a name, or nothing
-                    23 if !given.contains(&0) => {
-                        let table = self.place(&arguments[0]);
-                        let inner = self.inner(table);
-                        self.join(value, inner, changed);
-                        kinds = self.items(table) | NONE;
-                    }
-                    // largest and sum of a list of whole numbers, if of anything
-                    15 | 17 if given == [LIST] => {
-                        let list = self.place(&arguments[0]);
-                        if self.items(list) & !INT == 0 {
-                            kinds = INT;
-                        }
-                    }
                     _ => {}
                 }
+            }
+            Expression::Library(number, _, arguments) => {
+                kinds = self.library(&program.words[*number], expression, arguments, changed);
             }
             _ => {}
         }
@@ -452,7 +527,7 @@ impl Types {
     fn expression(&mut self, program: &Program, expression: &Expression, variables: &mut [Kinds], changed: &mut bool) -> Result<Kinds, String> {
         let mut kinds = self.plain(program, expression, variables, changed)?;
         if self.split {
-            kinds = self.follow(expression, kinds, changed);
+            kinds = self.follow(program, expression, kinds, changed);
             // kinds only grow, so the last round leaves what the translator reads
             *self.found.entry((self.owner, ptr::from_ref(expression))).or_insert(0) |= kinds;
         }
@@ -505,6 +580,16 @@ impl Types {
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| of(self, argument, variables)).collect::<Result<Vec<_>, _>>()?;
                 word(*code, &kinds)
+            }
+            // only the C translator has these: what they give is worked out in `follow`
+            Expression::Library(_, _, arguments) => {
+                for argument in arguments {
+                    of(self, argument, variables)?;
+                }
+                if !self.split {
+                    return Err("words written in C are for the back end that writes C".into());
+                }
+                0
             }
             Expression::Append(number, make, _, value) => {
                 of(self, value, variables)?;

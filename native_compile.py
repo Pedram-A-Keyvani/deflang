@@ -279,8 +279,52 @@ def _setting(execute, line: str) -> bool:
     return False
 
 
+# what a C body can say it is given, and also what it gives
+_TAKEN = {"value", "int", "bool", "float", "text", "list", "table", "T",
+          "list of int", "list of text", "list of T", "table of T"}
+_GIVEN = _TAKEN | {"new list", "new table"}
+_SIGNATURE = re.compile(r"given (?P<taken>.+?)(?:, gives (?P<gives>.+?)(?P<nothing> or nothing)?|(?P<fails>, fails))?")
+
+
+def _c_back_end() -> bool:
+    return os.environ.get("DEFLANG_BACKEND") == "c"
+
+
+def _c_word(definition):
+    """The C body under a word, for the back end that writes C."""
+    body = getattr(definition, "native", None)
+    if body is None or not _c_back_end() or definition.hooks or definition.argument_mode == "written":
+        return None
+    return body
+
+
+def _c_versions(definition) -> list:
+    """A C body's versions: what each is given and gives, and its C lines."""
+    found, where = [], f"the C body of `{definition.source}`"
+    count = len(definition.patterns[0].groupindex)
+    for line in _c_word(definition).lines():
+        if line.startswith("given "):
+            match = _SIGNATURE.fullmatch(line.rstrip())
+            taken = match and ([] if match["taken"] == "nothing" else match["taken"].split(", "))
+            if match is None or len(taken) != count or not set(taken) <= _TAKEN \
+                    or match["gives"] is not None and match["gives"] not in _GIVEN:
+                raise DefException(f"{where}: this does not say what {count} values it is given "
+                                   f"and what it gives: {line}")
+            gives = "fails" if match["fails"] else match["gives"] or "nothing"
+            found.append((taken, gives, bool(match["nothing"]), []))
+        elif line.strip():
+            if not found:
+                raise DefException(f"{where}: it starts with a line `given ...`")
+            found[-1][3].append(SLOT_REGEX.sub(r"A\1", line))
+    if not found:
+        raise DefException(f"{where}: it has no line `given ...`")
+    return found
+
+
 def _word(definition):
     """The native word a definition is, or None."""
+    if _c_word(definition) is not None:
+        return "library"
     known = WORDS.get(definition.source)
     if known is None or definition.language != "python" or definition.hooks:
         return None
@@ -322,6 +366,7 @@ class _Program:
         self.of_bodies = dict(zip(ir["program_definitions"], execute.definitions))
         self.of_lines = called_by_lines
         self.bodies = {id(definition): records[index].get("tree") for index, definition in self.of_bodies.items()}
+        self.library = {}  # id(definition) -> (index, definition) of the words with a C body
         self.texts = {}  # text -> index
         self.sites = {}  # segments -> index
         self.functions = {}  # id(definition) -> function index
@@ -340,6 +385,15 @@ class _Program:
         for segments in self.sites:
             out.append(" ".join([str(len(segments))] + [
                 f"p {part}" if isinstance(part, int) else f"t {_hex(part)}" for part in segments]))
+        if self.library:
+            out += ["cwords", str(len(self.library))]
+            for _, definition in sorted(self.library.values(), key=lambda found: found[0]):
+                versions = _c_versions(definition)
+                out.append(f"{_hex(definition.source)} {len(versions)}")
+                for taken, gives, nothing, code in versions:
+                    kinds = [kind.replace(" ", "-") for kind in taken]
+                    out.append(" ".join([str(len(kinds))] + kinds + [gives.replace(" ", "-"), "1" if nothing else "0",
+                                                                     _hex("\n".join(code))]))
         out += ["functions", str(len(functions))] + [function.code(code) for function, code in functions]
         out.append(main.code(main_code))
         for warning in self.warnings:
@@ -616,6 +670,9 @@ class _Function:
         if op == "give":
             return self.give(arguments[0]["words"], self.site(node["text"]), where)
         values = [self.value(argument, where) for argument in arguments]
+        if op == "library":
+            index = self.program.library.setdefault(id(definition), (len(self.program.library), definition))[0]
+            return " ".join(["library", str(index), str(self.site(node["text"])), str(len(values))] + values)
         if op == "say":
             return f"say {values[0]}"
         if op == "question":

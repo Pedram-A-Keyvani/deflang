@@ -815,6 +815,7 @@ impl Writer<'_, '_> {
                 let b = self.expression(b)?;
                 self.operate(*operation, *site, a, b)
             }
+            Expression::Library(..) => return Err("words written in C are for the back end that writes C".into()),
             Expression::Word(code, site, arguments) => {
                 let values = arguments.iter().map(|argument| self.expression(argument)).collect::<Result<Vec<_>, _>>()?;
                 let kinds: Vec<Kinds> = values.iter().map(|value| value.3).collect();
@@ -1052,6 +1053,7 @@ impl Writer<'_, '_> {
             Expression::None | Expression::Say(_) | Expression::Set(..) | Expression::Each(..) | Expression::Append(..)
             | Expression::Ask(..) | Expression::AskMany(..) | Expression::Question(_) | Expression::IsNot => kind::NONE,
             Expression::Fail(_) => 0,
+            Expression::Library(..) => return Err("words written in C are for the back end that writes C".into()),
             Expression::Word(code, _, arguments) => {
                 let kinds = arguments.iter().map(|argument| self.kinds_of(argument)).collect::<Result<Vec<_>, _>>()?;
                 kind::word(*code, &kinds)

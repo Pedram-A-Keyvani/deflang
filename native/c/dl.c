@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,15 @@ static void write_site(FILE *out, dl_where where) {
 }
 _Noreturn void dl_raised(dl_where where, const char *kind, const char *message) {
     flush(); fputs("in '", stderr); write_site(stderr, where); fprintf(stderr, "': %s: %s\n", kind, message); exit(1);
+}
+_Noreturn void dl_failed(dl_where where, const char *kind, const char *format, ...) {
+    char message[200];
+    va_list rest; va_start(rest, format); vsnprintf(message, sizeof message, format, rest); va_end(rest);
+    dl_raised(where, kind, message);
+}
+const char *dl_type_name(dl_value v) {
+    static const char *names[] = {"NoneType", "bool", "int", "float", "str", "range", "list", "dict"};
+    return names[v.tag];
 }
 _Noreturn void dl_too_deep(dl_where where) { flush(); fputc('\'', stderr); write_site(stderr, where); fputs("' never finishes (it keeps matching itself)\n", stderr); exit(1); }
 _Noreturn void dl_overflow(dl_where where) { dl_raised(where, "OverflowError", "the result does not fit in 64 bits"); }

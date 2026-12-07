@@ -5,6 +5,7 @@
 mod code;
 mod emit_c;
 mod input;
+mod library;
 mod types;
 
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ fn runtime() -> Result<PathBuf, String> {
     }
 }
 
-/// The program as C, compiled with the C runtime and words into one executable
+/// The program as C, compiled with the C runtime into one executable
 /// (trial: $DEFLANG_BACKEND=c). $DEFLANG_C_FLAGS replaces the optimizing flags.
 fn build_c(source: &str, program: &Path, output: &Path) -> Result<(), String> {
     let runtime = match std::env::var_os("DEFLANG_C") {
@@ -58,7 +59,6 @@ fn build_c(source: &str, program: &Path, output: &Path) -> Result<(), String> {
         .arg("-I")
         .arg(&runtime)
         .arg(&written)
-        .arg(runtime.join("words.c"))
         .arg(runtime.join("dl.c"))
         .args(["-lpthread", "-lm", "-o"])
         .arg(output)

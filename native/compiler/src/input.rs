@@ -2,6 +2,8 @@
 
 use std::iter::Peekable;
 
+use crate::library::{Type, Version, Word};
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Make {
     Never,
@@ -31,6 +33,7 @@ pub enum Expression {
     Each(u64, usize, Box<Expression>, Box<Expression>), // site, variable, items, step
     If(Box<Expression>, Box<Expression>, Box<Expression>), // condition, then, otherwise
     Call(usize, u64, Vec<Expression>), // function, site
+    Library(usize, u64, Vec<Expression>), // a word a library writes in C, site
 }
 
 impl Expression {
@@ -59,7 +62,7 @@ impl Expression {
             Expression::Say(a) | Expression::Question(a) | Expression::Set(_, a) | Expression::Append(_, _, _, a) => vec![a],
             Expression::Operate(_, _, a, b) | Expression::Each(_, _, a, b) => vec![a, b],
             Expression::If(a, b, c) => vec![a, b, c],
-            Expression::Word(_, _, arguments) | Expression::Call(_, _, arguments) => arguments.iter().collect(),
+            Expression::Word(_, _, arguments) | Expression::Call(_, _, arguments) | Expression::Library(_, _, arguments) => arguments.iter().collect(),
         }
     }
 }
@@ -85,6 +88,7 @@ pub struct Program<'a> {
     pub texts: usize,
     pub functions: Vec<Function>,
     pub main: Function,
+    pub words: Vec<Word>,
 }
 
 struct Words<'a>(Peekable<std::str::SplitAsciiWhitespace<'a>>);
@@ -144,8 +148,33 @@ impl<'a> Words<'a> {
                 let arguments = (0..count).map(|_| self.expression()).collect::<Result<_, _>>()?;
                 Expression::Call(function, site, arguments)
             }
+            "library" => {
+                let (word, site, count) = (self.number()?, self.number()?, self.number::<usize>()?);
+                let arguments = (0..count).map(|_| self.expression()).collect::<Result<_, _>>()?;
+                Expression::Library(word, site, arguments)
+            }
             other => return Err(format!("unknown expression: {other}")),
         })
+    }
+
+    fn text(&mut self) -> Result<String, String> {
+        let word = self.next()?;
+        let digits = word.strip_prefix('x').ok_or_else(|| format!("not a text: {word}"))?.as_bytes();
+        let bytes = digits.chunks(2).map(|pair| std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok()).ok_or_else(|| format!("not a text: {word}"))).collect::<Result<Vec<u8>, _>>()?;
+        String::from_utf8(bytes).map_err(|error| error.to_string())
+    }
+
+    fn word(&mut self) -> Result<Word, String> {
+        let name = self.text()?;
+        let versions = (0..self.number::<usize>()?)
+            .map(|_| {
+                let taken = (0..self.number::<usize>()?).map(|_| Type::read(self.next()?)).collect::<Result<_, _>>()?;
+                let gives = Type::read(self.next()?)?;
+                let or_nothing = self.number::<u8>()? != 0;
+                Ok(Version { taken, gives, or_nothing, code: self.text()? })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Word { name, versions })
     }
 
     fn boxed(&mut self) -> Result<Box<Expression>, String> {
@@ -185,5 +214,11 @@ pub fn read(source: &str) -> Result<Program<'_>, String> {
     let main = words.function()?;
     let mut head = source[..start].split_ascii_whitespace().skip_while(|word| *word != "texts").skip(1);
     let texts = head.next().and_then(|count| count.parse().ok()).ok_or("the program has no texts")?;
-    Ok(Program { tables: &source[..start], texts, functions, main })
+    let mut library = Vec::new();
+    if let Some(at) = source[..start].find("\ncwords\n") {
+        let mut words = Words(source[at..start].split_ascii_whitespace().peekable());
+        words.next()?;
+        library = (0..words.number::<usize>()?).map(|_| words.word()).collect::<Result<_, _>>()?;
+    }
+    Ok(Program { tables: &source[..start], texts, functions, main, words: library })
 }
