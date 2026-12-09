@@ -1,5 +1,11 @@
 # def-lang
 
+> **This is the first def-lang, written in Python.** Current work is in
+> [deflang-c](https://github.com/Pedram-A-Keyvani/deflang-c), a compiler written in C.
+>
+> The install commands below that fetch from `deflang-lib` no longer work: that library was
+> replaced, and the Python one is kept only at its git tag `python-library`, in `old/`.
+
 def-lang is a small programming language with readable, phrase-like syntax. You
 define words in Python or def-lang, then use them to write programs.
 

@@ -1,5 +1,8 @@
 # deflang-native
 
+> Part of the first def-lang, written in Python. Current work is in
+> [deflang-c](https://github.com/Pedram-A-Keyvani/deflang-c).
+
 The native compiler of [MACHINE-CODE.md](../../MACHINE-CODE.md): it writes machine
 code for a program with Cranelift and links it with the runtime in `runtime/`. The
 executable needs only the C library.
